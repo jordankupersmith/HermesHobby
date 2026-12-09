@@ -1,0 +1,18 @@
+# systembuild-backup.timer — weekly schedule for systembuild-backup.service.
+#
+# Part of Phase 8 (P8-C1). Installed by phase8_step1_install.sh; enabled (not
+# started) by the installer — the owner starts it or reboots.
+# Persistent=true: if the host was off or asleep at the scheduled time, the
+# backup runs at the next boot. Failures retry via the service's
+# Restart=on-failure / RestartSec=3600 / StartLimitIntervalSec=0.
+
+[Unit]
+Description=Weekly SystemBuild encrypted backup schedule
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=30m
+
+[Install]
+WantedBy=timers.target

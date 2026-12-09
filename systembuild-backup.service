@@ -1,0 +1,60 @@
+# systembuild-backup.service — run phase8_backup.sh --apply with hourly retry.
+#
+# Part of Phase 8 (P8-C1). Installed by phase8_step1_install.sh into
+# /etc/systemd/system/ together with systembuild-backup.timer (weekly).
+#
+# Retry semantics (owner decision 2026-12-04: hourly retry until success):
+#   - Type=oneshot + Restart=on-failure: every non-zero exit — a failed VM
+#     pull, an integrity_check failure, insufficient space, AND a failed Mac
+#     offsite copy — schedules a restart after RestartSec=3600.
+#   - StartLimitIntervalSec=0 (Unit section): the retry never gives up.
+#   - The script itself takes /run/lock/systembuild-backup.lock with flock -n,
+#     so a manual run and this unit (or a slow retry) can never overlap.
+#
+# Sandboxing notes — protections ENABLED:
+#   UMask=077, PrivateTmp=yes  : workdir/manifest/tar staging stay private.
+#   ProtectSystem=strict       : /usr, /boot, /etc mounted read-only; the run
+#                                only READS /etc/* and /var/lib/* and writes
+#                                only to the ReadWritePaths below.
+#   ProtectHome=read-only      : the git bundle step reads the repo under
+#                                ${SITE_HOME}/Documents (read is enough).
+#   NoNewPrivileges, kernel/control-group/SGID/realtime/personality guards:
+#                                standard hardening; ssh/gpg/tar need none of it.
+#   ReadWritePaths             : destination (created 0700 by the script; the
+#                                leading '-' allows it to be absent at start)
+#                                and /run/lock for the flock lock file.
+# Sandboxing notes — protections deliberately NOT enabled (with why):
+#   PrivateNetwork / IPAddressDeny / RestrictAddressFamilies beyond AF_INET6:
+#     the run NEEDS outbound network twice — SSH to media-vm for /data/config
+#     and SSH+scp to the Mac for the offsite copy. Restricting either breaks
+#     the backup (a Mac failure must remain a *backup failure*, not a sandbox
+#     error).
+#   ProtectSystem=full would add nothing useful over strict here; strict is the
+#     stronger setting and is the one enabled.
+
+[Unit]
+Description=SystemBuild encrypted backup (config + secrets, not media)
+Documentation=file:/usr/local/sbin/phase8/phase8_backup.sh
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/phase8/phase8_backup.sh --apply
+Restart=on-failure
+RestartSec=3600
+UMask=077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/backups -/var/backups/systembuild -/run/lock
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
