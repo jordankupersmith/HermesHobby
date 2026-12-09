@@ -849,9 +849,12 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       - `phase8_diag.sh` D1–D8 (repo clean/pushed/origin/LICENSE, newest archive
         age/mode/members, `/tmp/opencode` secret names, canonical install drift,
         timer enabled, Mac reachability). Root-only checks SKIP without root.
-      - **Open:** G7 (LAN/VPN identifiers) and D3 (origin name) fail until the
-        M3 rename and M4 rewrite land. `PHASE8_ALLOW_PRE_REWRITE=1` is the only
-        interim downgrade, and it prints a banner.
+      - **Resolved (2026-12-09):** G7 and D3 now pass — the M3 rename
+        (`hermes_agent` → `jordankupersmith/HermesHobby`) and the M4 history
+        rewrite both landed, and the rewritten history was force-pushed to
+        `origin/main` on 2026-12-09. A clean remote clone passes phase 5/7/8
+        guardrails and all 22 `tests/test_*.py` suites. **Remaining (M5,
+        owner-run):** live convergence on the host and the `v1.0.0` tag.
       - **Phase 5 guardrail fixed in the same change:** RESUME.md lost the live
         pins, next commands and fix 61 pointer in the Phase 8 rewrite; restored
         (G23/G24 pass). No assertion was weakened.

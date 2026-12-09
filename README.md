@@ -79,7 +79,7 @@ global OpenCode config, not in this repository.
 The full guide is **`QUICKSTART.md`**. The short version:
 
 ```bash
-git clone git@github.com:jordankupersmith/hermes_agent.git SystemBuild
+git clone git@github.com:jordankupersmith/HermesHobby.git SystemBuild
 cd SystemBuild
 # Phases 0-4: host baseline, user isolation, LiteLLM, Hermes
 sudo bash phase1_apply.sh
@@ -101,9 +101,10 @@ sudo bash /usr/local/sbin/phase7/phase7_apply.sh && sudo bash /usr/local/sbin/ph
 Then follow `phase5_manual_steps.md` Step 10 for the steps that need a person
 (TV client, Jellyfin users, Jellyseerr).
 
-**Repository name:** the repository is currently named `hermes_agent` on GitHub.
-Renaming it to `SystemBuild` is an open decision. If the rename happens, GitHub
-redirects the old URL, but the clone line above will be updated to match.
+**Repository name:** the repository was renamed from `hermes_agent` to
+**`jordankupersmith/HermesHobby`** on 2026-12-09. GitHub redirects the old URL,
+but the clone line above already points at the new name. The pre-rename
+mentions elsewhere in the docs are historical records, not live URLs.
 
 ## Normalizer policy
 

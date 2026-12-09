@@ -13,7 +13,7 @@
 ## Step 0 — Clone and inspect
 
 ```bash
-git clone git@github.com:jordankupersmith/hermes_agent.git SystemBuild
+git clone git@github.com:jordankupersmith/HermesHobby.git SystemBuild
 cd SystemBuild
 ```
 
