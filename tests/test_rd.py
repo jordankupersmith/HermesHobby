@@ -6,7 +6,7 @@ behaviour: unknown field names are silently dropped on PUT and the call still
 returns 202. That is exactly the trap that made the old `category` field look
 successful, so the verify step must catch a wrong name.
 """
-import json, os, subprocess, sys, threading, re
+import json, os, subprocess, sys, threading, re, tempfile, atexit, shutil
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # Radarr's real qBittorrent field names (movieCategory is the one that matters)
@@ -67,15 +67,19 @@ def extract_block(path):
         sys.exit("could not extract the python block from qbt_admin.sh")
     return m.group(1)
 
-block = extract_block("/home/USERNAME/Documents/SystemBuild/qbt_admin.sh")
-open("/tmp/opencode/f61/rd_block.py", "w").write(block)
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TMPDIR = tempfile.mkdtemp(prefix="test_rd_")
+atexit.register(shutil.rmtree, TMPDIR, ignore_errors=True)
+block = extract_block(os.path.join(REPO, "qbt_admin.sh"))
+block_path = os.path.join(TMPDIR, "rd_block.py")
+open(block_path, "w").write(block)
 
 def run(client, cat="radarr"):
     state = State(client)
     srv = serve(state)
     port = srv.server_address[1]
     env = dict(os.environ, KEY="testkey", CAT=cat)
-    r = subprocess.run([sys.executable, "/tmp/opencode/f61/rd_block.py",
+    r = subprocess.run([sys.executable, block_path,
                         "http://127.0.0.1:%d" % port],
                        capture_output=True, text=True, env=env)
     srv.shutdown()
