@@ -4,9 +4,22 @@
 # Checks the subtitle extraction cache, the SubtitleEncoder timings in the log,
 # the encoding settings, and how many subtitle streams the film carries.
 #
-# Run as root on HOSTNAME:   bash diagnose_subtitles.sh
+# Run as root on ${HOST_NAME} (from site.env):   bash diagnose_subtitles.sh
 
 set -uo pipefail
+
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file. This script reads the VM
+# over the deploy key, so it fails closed when neither source provides them.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+: "${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}"
+: "${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root: sudo bash $0" >&2
@@ -14,7 +27,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/media-vm/known_hosts)
-VM=USERNAME@VM_IP
+VM="${SITE_USER}@${VM_IP}"
 
 ssh "${K[@]}" "$VM" 'sudo bash -s' <<'EOS'
 echo "== subtitle cache size =="

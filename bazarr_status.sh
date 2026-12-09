@@ -30,15 +30,28 @@
 
 set -uo pipefail
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file. This script reads the VM's
+# APIs, so it fails closed when neither source provides them.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+: "${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}"
+: "${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}"
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root: sudo bash $0" >&2
     exit 1
 fi
 
 KEY="$(grep -m1 '^BAZARR_API_KEY=' /opt/media-assistant/.env 2>/dev/null | cut -d= -f2-)"
-BASE="http://VM_IP:6767"
+BASE="http://${VM_IP}:6767"
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/media-vm/known_hosts)
-VM=USERNAME@VM_IP
+VM="${SITE_USER}@${VM_IP}"
 
 # A title term (any non-flag first argument) narrows every list below.
 TERM=""
@@ -213,7 +226,7 @@ if not shown:
 echo "== Radarr's side (the film half) =="
 RDK="$(grep -m1 '^RADARR_API_KEY=' /opt/media-assistant/.env 2>/dev/null | cut -d= -f2-)"
 if [ -n "${RDK:-}" ]; then
-    curl -s -m 10 -H "X-Api-Key: $RDK" "http://VM_IP:7878/api/v3/movie" 2>/dev/null \
+    curl -s -m 10 -H "X-Api-Key: $RDK" "http://${VM_IP}:7878/api/v3/movie" 2>/dev/null \
       | TERM="$TERM" python3 -c '
 import json, os, re, sys
 

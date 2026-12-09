@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
 # Phase 6 — Python Telegram Front-Door & Media Extraction Pipeline
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, IDEMPOTENT, ADDITIVE. Run with:
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase6_apply.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase6_apply.sh
 #
 # All apply + verification output is tee'd to phase6.out (best-effort chowned
-# to USERNAME:USERNAME 640 at the end so the agent can always read it).
+# to ${SITE_USER}:${SITE_USER} 640 at the end so the agent can always read it).
 #
 # This script:
 #   * installs media_assistant.py to /opt/media-assistant/media_assistant.py
@@ -23,8 +23,33 @@
 
 set -euo pipefail
 
-LOG=/home/USERNAME/Documents/SystemBuild/phase6.out
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+LOG="${SITE_HOME}/Documents/SystemBuild/phase6.out"
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
 DAEMON_SRC="$SRC_DIR/media_assistant.py"
 ASSISTANT_HOME=/opt/media-assistant
 DAEMON_DST="$ASSISTANT_HOME/media_assistant.py"
@@ -123,7 +148,7 @@ WantedBy=multi-user.target
 UNIT
 pass "wrote media-assistant.service"
 
-cat > /etc/systemd/system/media-normalize-sync.service <<'UNIT'
+cat > /etc/systemd/system/media-normalize-sync.service <<UNIT
 [Unit]
 Description=SystemBuild Phase 6: sync media-normalize log from media-vm
 After=network-online.target
@@ -131,7 +156,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=root
-ExecStart=/bin/bash -c 'ssh -i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/media-vm/known_hosts -o ConnectTimeout=10 USERNAME@VM_IP "sudo cat /var/log/media-normalize.log" > /run/media-assistant/media-normalize.log.tmp 2>/dev/null && mv -f /run/media-assistant/media-normalize.log.tmp /run/media-assistant/media-normalize.log && chown root:mediabot /run/media-assistant/media-normalize.log && chmod 0640 /run/media-assistant/media-normalize.log || true'
+# Heredoc UNQUOTED on purpose: ${SITE_USER}@${VM_IP} come from site.env
+# (M2 batch B); the ExecStart carries no other shell-expandable text.
+ExecStart=/bin/bash -c 'ssh -i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/media-vm/known_hosts -o ConnectTimeout=10 ${SITE_USER}@${VM_IP} "sudo cat /var/log/media-normalize.log" > /run/media-assistant/media-normalize.log.tmp 2>/dev/null && mv -f /run/media-assistant/media-normalize.log.tmp /run/media-assistant/media-normalize.log && chown root:mediabot /run/media-assistant/media-normalize.log && chmod 0640 /run/media-assistant/media-normalize.log || true'
 UNIT
 cat > /etc/systemd/system/media-normalize-sync.timer <<'UNIT'
 [Unit]
@@ -162,7 +189,7 @@ fi
 for pair in prowlarr:9696 radarr:7878 lidarr:8686 sonarr:8989 bazarr:6767 \
             jellyfin:8096 jellyseerr:5055 qbittorrent:8080; do
     APP="${pair%%:*}"; PORT="${pair##*:}"
-    append_env "$ENVF" "${APP^^}_URL" "http://VM_IP:$PORT" && \
+    append_env "$ENVF" "${APP^^}_URL" "http://${VM_IP}:$PORT" && \
         echo "  [harvest] ${APP^^}_URL" || true
 done
 
@@ -183,7 +210,7 @@ fi
 # Jellyfin API key (best-effort, from VM)
 JFKEY="$(ssh -i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes \
     -o UserKnownHostsFile=/etc/media-vm/known_hosts -o ConnectTimeout=10 \
-    USERNAME@VM_IP \
+    "${SITE_USER}@${VM_IP}" \
     'sudo python3 -c "
 import sqlite3,json
 try:
@@ -201,12 +228,12 @@ for APP in prowlarr radarr lidarr sonarr bazarr; do
     if [ "$APP" = "bazarr" ]; then
         K="$(ssh -i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=/etc/media-vm/known_hosts -o ConnectTimeout=10 \
-            USERNAME@VM_IP \
+            "${SITE_USER}@${VM_IP}" \
             'sudo grep -m1 "apikey:" /data/config/bazarr/config/config.yaml 2>/dev/null | sed "s/.*apikey:[[:space:]]*//" | tr -d "\"'"'"'"' || true)"
     else
         K="$(ssh -i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=/etc/media-vm/known_hosts -o ConnectTimeout=10 \
-            USERNAME@VM_IP \
+            "${SITE_USER}@${VM_IP}" \
             "sudo grep -oP '(?<=<ApiKey>)[^<]+' /data/config/$APP/config/config.xml 2>/dev/null | head -1" || true)"
     fi
     [ -n "$K" ] && append_env "$ENVF" "${APP^^}_API_KEY" "$K" && echo "  [harvest] ${APP^^}_API_KEY" || \
@@ -216,7 +243,7 @@ done
 # Jellyseerr API key (best-effort)
 JSKEY="$(ssh -i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes \
     -o UserKnownHostsFile=/etc/media-vm/known_hosts -o ConnectTimeout=10 \
-    USERNAME@VM_IP \
+    "${SITE_USER}@${VM_IP}" \
     'sudo python3 -c "
 import json,os
 p=\"/data/config/jellyseerr/settings.json\"

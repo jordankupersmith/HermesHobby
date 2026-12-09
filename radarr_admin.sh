@@ -42,6 +42,16 @@
 # read back - a 202 is not proof (fix 84). Nothing is written without --apply.
 set -uo pipefail
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root: sudo bash $0" >&2
     exit 1
@@ -49,7 +59,7 @@ fi
 
 ENVF="${ENVF:-/opt/media-assistant/.env}"
 KEY="$(grep -m1 '^RADARR_API_KEY=' "$ENVF" 2>/dev/null | cut -d= -f2-)"
-BASE="${BASE:-http://VM_IP:7878}"
+BASE="${BASE:-http://${VM_IP:-127.0.0.1}:7878}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/phase5}"
 
 MODE=status

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
 # Phase 4 — Nous Hermes Agent: pinned install, config, secrets & systemd units
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, IDEMPOTENT, ADDITIVE.  Run with:
 #
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase4_apply.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase4_apply.sh
 #
 # All apply + verification output is tee'd to
-# /home/USERNAME/Documents/SystemBuild/phase4.out (best-effort chowned to
-# USERNAME:USERNAME 644 at the very end so the agent can always read it).
+# ${SITE_HOME}/Documents/SystemBuild/phase4.out (best-effort chowned to
+# ${SITE_USER}:${SITE_USER} 644 at the very end so the agent can always read it).
 #
 # This script:
 #   * clones Nous Hermes Agent at the PINNED release tag v0.23.0 into
@@ -51,8 +51,33 @@
 
 set -euo pipefail
 
-LOG=/home/USERNAME/Documents/SystemBuild/phase4.out
-CONF_SRC=/home/USERNAME/Documents/SystemBuild/phase4_config.yaml   # ABSOLUTE source path
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+LOG="${SITE_HOME}/Documents/SystemBuild/phase4.out"
+CONF_SRC="${SITE_HOME}/Documents/SystemBuild/phase4_config.yaml"   # ABSOLUTE source path
 HERMES_HOME=/var/lib/hermes
 CONF=/var/lib/hermes/config.yaml
 ENVF=/etc/hermes/hermes.env
@@ -520,7 +545,7 @@ else
     echo "                  ZEN_API_KEY) so LITELLM_API_KEY can be derived, then re-run this"
     echo "                  script — it fills both missing keys automatically."
     echo "               2. sudo systemctl enable --now hermes-serve hermes-api"
-    echo "               3. sudo bash /home/USERNAME/Documents/SystemBuild/phase4_diag.sh"
+    echo "               3. sudo bash ${SITE_HOME}/Documents/SystemBuild/phase4_diag.sh"
 fi
 
 # ======================================================================
@@ -827,7 +852,7 @@ if command -v ss >/dev/null 2>&1; then
         [ -n "$l" ] || continue
         ssh_seen="$ssh_seen $l"
         case "$l" in
-            HOST_LAN_IP:22|127.0.0.1:22) ;;
+            "${LAN_IP}:22"|127.0.0.1:22) ;;
             *) ssh_bad=1 ;;
         esac
     done < <(ss -tlnH 'sport = :22' 2>/dev/null | awk '{print $4}')
@@ -835,7 +860,7 @@ if command -v ss >/dev/null 2>&1; then
     if [ -z "$ssh_seen" ]; then
         fail "no :22 listeners found — ssh.socket down?"
     elif [ "$ssh_bad" -eq 0 ]; then
-        pass "SSH listeners unchanged (HOST_LAN_IP:22 + 127.0.0.1:22 only)"
+        pass "SSH listeners unchanged (${LAN_IP}:22 + 127.0.0.1:22 only)"
     else
         fail "unexpected :22 listener(s) present (wildcard/IPv6?)"
     fi
@@ -845,9 +870,9 @@ fi
 
 # ----------------------------------------------------------------------
 # Best-effort: guarantee the conventional log path is readable by the agent
-# (USERNAME), no matter which uid/umask wrote it.
+# (${SITE_USER}), no matter which uid/umask wrote it.
 if [ -f "$LOG" ]; then
-    chown USERNAME:USERNAME "$LOG" 2>/dev/null || true
+    chown "${SITE_USER}:${SITE_USER}" "$LOG" 2>/dev/null || true
     chmod 644 "$LOG" 2>/dev/null || true
 fi
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Phase 5 — KVM/libvirt media-vm + Docker media stack + torrent VPN kill-switch
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, IDEMPOTENT, ADDITIVE.  Run the CANONICAL ROOT-OWNED copy with:
 #
@@ -9,7 +9,7 @@
 #
 # All apply + verification output is appended to /var/log/systembuild/phase5.out
 # (fix 12 + fix 26: 640 root:root inside a 750 root:root directory with
-# u:USERNAME:x directory traversal ACL + u:USERNAME:r file ACL, or root:adm 750/640
+# u:${SITE_USER}:x directory traversal ACL + u:${SITE_USER}:r file ACL, or root:adm 750/640
 # fallback when setfacl is unavailable).
 # fix 39: the log is APPEND-ONLY (a delimited run header per run, rotated to
 # phase5.out.1 at 10 MiB) — a re-run never destroys the previous run's record.
@@ -23,15 +23,15 @@
 #   WireGuard private key (and any OpenVPN password) with your VPN provider.
 #
 # DISCOVERY MODE NOTE (fix 31 — DISCOVERY_MODE=pinned|broadcast):
-#   Default is DISCOVERY_MODE=pinned (socat binds HOST_LAN_IP:7359/udp).
+#   Default is DISCOVERY_MODE=pinned (socat binds ${LAN_IP}:7359/udp).
 #   Because Linux UDP sockets bound to a unicast IP do NOT receive limited
 #   broadcast packets sent to 255.255.255.255:7359, `pinned` mode means
-#   Jellyfin clients must enter http://HOST_LAN_IP:8096 manually.
+#   Jellyfin clients must enter http://${LAN_IP}:8096 manually.
 #   Set DISCOVERY_MODE=broadcast to bind 0.0.0.0:7359/udp (restricted via UFW
-#   `ufw allow in on eno1 from 192.168.1.0/24 to any port 7359 proto udp`
-#   plus systemd IPAddressDeny=any and IPAddressAllow=192.168.1.0/24 VM_IP).
+#   `ufw allow in on eno1 from ${LAN_SUBNET} to any port 7359 proto udp`
+#   plus systemd IPAddressDeny=any and IPAddressAllow=${LAN_SUBNET} ${VM_IP}).
 #   fix 57 — broadcast mode only works when Jellyfin's responder is reachable on
-#   the VM side; phase5_compose.yaml now publishes VM_IP:7359/udp. With
+#   the VM side; phase5_compose.yaml now publishes ${VM_IP}:7359/udp. With
 #   only 8096/tcp published, the relay forwarded every probe into a closed port
 #   (ICMP port-unreachable) and no client could ever auto-discover the server.
 #
@@ -62,9 +62,9 @@
 #     (device naming is not guaranteed). The LV stays UNMOUNTED on the host;
 #     it is formatted ext4 INSIDE the VM only after a fail-closed
 #     blkid -p + wipefs -n scan shows ZERO on-disk signatures;
-#   * provisions the VM via cloud-init seed ISO: user 'USERNAME' (uid 1000 =
+#   * provisions the VM via #     cloud-init seed ISO: user '${SITE_USER}' (uid 1000 =
 #     administration/login ONLY — never the stack uid), a dedicated host-only
-#     deploy SSH key (/etc/media-vm/deploy_ed25519 — never USERNAME's LAN key)
+#     deploy SSH key (/etc/media-vm/deploy_ed25519 — never ${SITE_USER}'s LAN key)
 #     with its own known_hosts file (VM rebuilds reset exactly that file, never
 #     the admin's), docker.io + docker compose v2 + ufw from Debian apt,
 #     package_update + package_upgrade + unattended-upgrades (the VM patches
@@ -97,15 +97,15 @@
 #     -d` (--profile is a global flag: it goes BEFORE the up subcommand) —
 #     the same start-gating pattern Phases 3 and 4 use for their secrets;
 #   * fix 52 — exposes the family requests UI too: host Caddy terminates TLS on
-#     HOST_LAN_IP:8443 (internal CA "Family Media CA") -> Jellyseerr 5055;
-#     the ufw row is 192.168.1.0/24-only and every admin UI stays VM/host-only;
-#   * fix 41 — exposes Jellyfin to the LAN: HOST_LAN_IP:8096/tcp via
+#     ${LAN_IP}:8443 (internal CA "Family Media CA") -> Jellyseerr 5055;
+#     the ufw row is ${LAN_SUBNET}-only and every admin UI stays VM/host-only;
+#   * fix 41 — exposes Jellyfin to the LAN: ${LAN_IP}:8096/tcp via
 #     systemd-socket-proxyd (jellyfin-lan-proxy.socket/.service, ALWAYS pinned
 #     to the LAN address — never a wildcard) plus a socat UDP relay for the
 #     7359 discovery beat whose bind FOLLOWS DISCOVERY_MODE:
-#       pinned    -> HOST_LAN_IP:7359/udp (default; no wildcard bind)
+#       pinned    -> ${LAN_IP}:7359/udp (default; no wildcard bind)
 #       broadcast -> 0.0.0.0:7359/udp, restricted by
-#                    `ufw allow in on eno1 from 192.168.1.0/24 to any port 7359 proto udp`
+#                    `ufw allow in on eno1 from ${LAN_SUBNET} to any port 7359 proto udp`
 #                    and systemd IPAddressDeny=any / IPAddressAllow.
 #     fix 50 — a host LAN-facing SOCKET unit must NEVER be ordered after
 #     network-online.target: sockets.target is ordered before basic.target,
@@ -129,10 +129,46 @@
 
 set -uo pipefail
 
-# fix 12 — the log lives in a ROOT-OWNED directory (never in USERNAME's home:
-# root's tee/chown/chmod on a jordan-writable path follows planted symlinks),
+# ---- site config (M2 batch A: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+# M2 batch B2 — phase5_compose.yaml now binds every published port to
+# "${VM_IP}" and advertises "${LAN_IP}", i.e. it uses compose VARIABLE
+# interpolation, not baked-in literals. Export the three values the compose
+# spec interpolates so any host-side `docker compose` on this file (config
+# dry-checks, CI validation) resolves them; the LIVE interpolation happens
+# inside media-vm, fed by the /opt/media-stack/.env written below next to the
+# pushed compose spec (both docker compose v2 and docker-compose v1 read that
+# project-dir .env automatically).
+export VM_IP LAN_IP LAN_SUBNET
+# regex forms of the site values, for the ufw-row EREs built below
+LAN_SUBNET_RE="$(printf '%s' "$LAN_SUBNET" | sed 's/[.]/\\./g')"
+
+# fix 12 — the log lives in a ROOT-OWNED directory (never in ${SITE_USER}'s home:
+# root's tee/chown/chmod on a ${SITE_USER}-writable path follows planted symlinks),
 # and the canonical script + compose copy is root-owned under /usr/local/sbin
-# (a jordan-writable source directory is never root-executed again).
+# (a ${SITE_USER}-writable source directory is never root-executed again).
 LOGDIR=/var/log/systembuild
 LOG="$LOGDIR/phase5.out"
 SCRIPT_DIR=/usr/local/sbin/phase5
@@ -141,11 +177,11 @@ COMPOSE_SRC="$SCRIPT_DIR/phase5_compose.yaml"
 # ---- VM constants (audit decisions) -----------------------------------------
 VM_NAME=media-vm
 VM_MAC=52:54:00:6d:65:6d
-VM_IP=VM_IP
+# VM_IP comes from site.env (identifier redacted from this file — M2 batch A).
 VM_VCPUS=3
 VM_MEMMIB=4096
 ROOT_GIB=20
-VM_USER=USERNAME
+VM_USER="$SITE_USER"
 # fix 3 — IMMUTABLE dated build, never the moving 'latest' pointer: if
 # upstream rebuilds, this URL 404s loudly instead of silently swapping bytes.
 IMG_NAME=debian-13-genericcloud-amd64-20261103-2651.qcow2
@@ -174,7 +210,7 @@ MEDIA_ASSISTANT_ENV=/opt/media-assistant/.env
 PROXY_SOCKET=/etc/systemd/system/jellyfin-lan-proxy.socket
 PROXY_SERVICE=/etc/systemd/system/jellyfin-lan-proxy.service
 DISCO_SERVICE=/etc/systemd/system/jellyfin-discovery.service
-# fix 31 — DISCOVERY_MODE=pinned|broadcast (default: pinned -> HOST_LAN_IP)
+# fix 31 — DISCOVERY_MODE=pinned|broadcast (default: pinned -> ${LAN_IP})
 DISCOVERY_MODE="${DISCOVERY_MODE:-pinned}"
 # fix 30 — libvirt network hook path for media-vm-lan-guard on reboot/net-start
 LIBVIRT_HOOK_DIR=/etc/libvirt/hooks
@@ -201,7 +237,7 @@ install -d -m 750 -o root -g root "$LOGDIR"
 
 # fix 12 — preflight: the SCRIPT FILE and $COMPOSE_SRC must be the ROOT-OWNED
 # copies in $SCRIPT_DIR: never group/world-writable, never a symlink. Scripts
-# and data sourced by root from a jordan-writable path are a takeover vector.
+# and data sourced by root from a ${SITE_USER}-writable path are a takeover vector.
 RAW_SELF="${BASH_SOURCE[0]:-$0}"
 print_copy_instructions() {
     echo "       Fix (run these AS ROOT — no sudo needed):"
@@ -252,7 +288,7 @@ for SRC_CHK in "$RAW_SELF" "$COMPOSE_SRC"; do
     fi
     if [ "$(stat -c '%u:%g' "$SRC_CHK" 2>/dev/null)" != "0:0" ]; then
         echo "FATAL: $SRC_CHK is not owned by root ($(stat -c '%U:%G' "$SRC_CHK" 2>/dev/null));" >&2
-        echo "       root must never execute a USERNAME-owned copy." >&2
+        echo "       root must never execute a ${SITE_USER}-owned copy." >&2
         print_copy_instructions
         exit 1
     fi
@@ -299,7 +335,7 @@ fi
 
 # fix 11 + fix 12 — pre-create all three logs INSIDE the root-owned LOGDIR
 # (root:root 640) BEFORE exec tee: a mid-run exit must never strand an
-# unreadable or vanished log, and must never chown/chmod on a USERNAME path.
+# unreadable or vanished log, and must never chown/chmod on a ${SITE_USER} path.
 for LF in "$LOG" "$LOG.apt" "$LOG.vi"; do
     if [ ! -f "$LF" ]; then
         install -m 640 -o root -g root /dev/null "$LF"
@@ -309,17 +345,17 @@ for LF in "$LOG" "$LOG.apt" "$LOG.vi"; do
     fi
 done
 
-# fix 12 + fix 26 — grant USERNAME traversal (`x` only, no directory list `r`)
-# on $LOGDIR (mode 750 root:root + `setfacl -m u:USERNAME:x "$LOGDIR"`, or
-# fallback `chgrp adm "$LOGDIR"` mode 750) AND read access (`u:USERNAME:r`) on
+# fix 12 + fix 26 — grant ${SITE_USER} traversal (`x` only, no directory list `r`)
+# on $LOGDIR (mode 750 root:root + `setfacl -m "u:${SITE_USER}:x" "$LOGDIR"`, or
+# fallback `chgrp adm "$LOGDIR"` mode 750) AND read access (`u:${SITE_USER}:r`) on
 # each log file (root:root 640, fallback root:adm 640). Without `x` on $LOGDIR,
-# a 750 root:root directory blocks `USERNAME` from reaching the file ACL inside.
+# a 750 root:root directory blocks `${SITE_USER}` from reaching the file ACL inside.
 grant_log_read() {
     local lf
     if [ -d "$LOGDIR" ] && [ ! -L "$LOGDIR" ]; then
         chown root:root "$LOGDIR" 2>/dev/null || true
         chmod 750 "$LOGDIR" 2>/dev/null || true
-        if command -v setfacl >/dev/null 2>&1 && setfacl -m u:USERNAME:x "$LOGDIR" 2>/dev/null; then
+        if command -v setfacl >/dev/null 2>&1 && setfacl -m "u:${SITE_USER}:x" "$LOGDIR" 2>/dev/null; then
             :
         else
             chgrp adm "$LOGDIR" 2>/dev/null || true
@@ -330,7 +366,7 @@ grant_log_read() {
         [ -f "$lf" ] || continue
         chown root:root "$lf" 2>/dev/null || true
         chmod 640 "$lf" 2>/dev/null || true
-        if command -v setfacl >/dev/null 2>&1 && setfacl -m u:USERNAME:r "$lf" 2>/dev/null; then
+        if command -v setfacl >/dev/null 2>&1 && setfacl -m "u:${SITE_USER}:r" "$lf" 2>/dev/null; then
             :
         else
             chgrp adm "$lf" 2>/dev/null || true
@@ -535,10 +571,10 @@ echo "   * Inside media-vm: ext4 /data (hardlink layout), docker.io from"
 echo "     Debian apt (NO get.docker.com), ufw hardened, compose stack in"
 echo "     /opt/media-stack. The 7 clearnet apps start immediately;"
 echo "     gluetun + qbittorrent start ONLY with real vpn.env credentials."
-echo "   * LAN exposure = Jellyfin + family requests UI: HOSTNAME:8096 -> VM_IP:8096"
-echo "     via systemd-socket-proxyd (always pinned to HOST_LAN_IP), a 7359/udp"
-echo "     discovery relay (DISCOVERY_MODE=$DISCOVERY_MODE), and Caddy https://HOST_LAN_IP:8443"
-echo "     -> VM_IP:5055 (LAN subnet only; *arr/qBt admin UIs stay off-LAN)."
+echo "   * LAN exposure = Jellyfin + family requests UI: ${HOST_NAME}:8096 -> ${VM_IP}:8096"
+echo "     via systemd-socket-proxyd (always pinned to ${LAN_IP}), a 7359/udp"
+echo "     discovery relay (DISCOVERY_MODE=$DISCOVERY_MODE), and Caddy https://${LAN_IP}:8443"
+echo "     -> ${VM_IP}:5055 (LAN subnet only; *arr/qBt admin UIs stay off-LAN)."
 echo "   * Appends harvested API keys to /opt/media-assistant/.env"
 echo "     (append-only, 600 mediabot:mediabot, never echoed; Phase 6 wiring)."
 echo "   * Phases 1–4 (ssh/UFW posture, LVM, litellm, hermes) are preserved;"
@@ -546,7 +582,7 @@ echo "     V9/V10 verify that read-only."
 echo "   * A first apply needs ~10–20 min: apt, ~325M image download,"
 echo "     VM boot, docker pulls."
 echo "   * SECURITY: until the FIRST Jellyfin admin account is created in the"
-echo "     setup wizard, ANY LAN device can claim http://HOST_LAN_IP:8096 —"
+echo "     setup wizard, ANY LAN device can claim http://${LAN_IP}:8096 —"
 echo "     complete the wizard immediately after this apply."
 echo "=============================================================="
 
@@ -638,7 +674,7 @@ if [ "${#NEED_APT[@]}" -gt 0 ]; then
 else
     echo "  [ok]      all required packages already installed"
 fi
-# fix 26 — re-apply $LOGDIR traversal ACL (u:USERNAME:x) now that `acl` is installed
+# fix 26 — re-apply $LOGDIR traversal ACL (u:${SITE_USER}:x) now that `acl` is installed
 grant_log_read "$LOG" "$LOG.apt" "$LOG.vi"
 if ! command -v virsh >/dev/null 2>&1 || ! command -v virt-install >/dev/null 2>&1; then
     echo "FATAL: libvirt clients/virtinst still absent — cannot provision media-vm."
@@ -667,7 +703,7 @@ if virsh net-info default >/dev/null 2>&1; then
     fi
     virsh net-autostart default >/dev/null 2>&1 && echo "  [ok]      default network autostart on"
 else
-    # fix 32 — root-only host wording (no sudo on HOSTNAME)
+    # fix 32 — root-only host wording (no sudo on ${HOST_NAME})
     echo "  *** WARN: default network undefined — define it as root and re-run:"
     echo "  ***       virsh net-define /usr/share/libvirt/networks/default.xml"
 fi
@@ -695,7 +731,7 @@ else
 fi
 chmod 600 "$DEB_KEY" "$DEB_PUB" 2>/dev/null
 # fix 10 — dedicated known_hosts for the deploy channel: the VM's host key
-# lives HERE (never in root's or USERNAME's personal known_hosts); a VM rebuild
+# lives HERE (never in root's or ${SITE_USER}'s personal known_hosts); a VM rebuild
 # resets exactly this file, nothing else.
 if [ ! -f "$DEB_KH" ]; then
     install -m 600 /dev/null "$DEB_KH"
@@ -823,10 +859,10 @@ if [ ! -f "$SEED_ISO" ]; then
 # fix 35: this heredoc is deliberately UNQUOTED so \$DEPLOY_PUB expands. Never
 # put backticks or stray \$ here: bash would execute them as root and inject
 # command output into the cloud-config (breaking YAML and the SSH key).
-# fix 37: user 'USERNAME' = uid 1000, ADMINISTRATION/LOGIN ONLY. The media stack
+# fix 37: user '${SITE_USER}' = uid 1000, ADMINISTRATION/LOGIN ONLY. The media stack
 # runs as numeric PUID/PGID 1001 (no passwd entry, no sudo), so container-side
 # code execution as the stack uid is not one sudo away from root in the VM.
-# NOPASSWD sudo is scoped to INSIDE media-vm only (no host sudo for USERNAME).
+# NOPASSWD sudo is scoped to INSIDE media-vm only (no host sudo for ${SITE_USER}).
 # DEBIAN DELTAS vs the original Ubuntu seed: compose v2 is packaged as
 # 'docker-compose' (Ubuntu names it docker-compose-v2); 'sudo' is NOT
 # preinstalled in Debian genericcloud images, so it is on the package list
@@ -834,7 +870,7 @@ if [ ! -f "$SEED_ISO" ]; then
 hostname: media-vm
 manage_etc_hosts: true
 users:
-  - name: USERNAME
+  - name: ${SITE_USER}
     gecos: SystemBuild admin user (media-vm only)
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
@@ -921,7 +957,7 @@ if virsh dominfo "$VM_NAME" >/dev/null 2>&1; then
     fi
 else
     # fix 10 — fresh VM: reset ONLY the deploy channel's host-key entry (the
-    # dedicated $DEB_KH file above; root's/jordan's own known_hosts untouched)
+    # dedicated $DEB_KH file above; root's/${SITE_USER}'s own known_hosts untouched)
     ssh-keygen -R "$VM_IP" -f "$DEB_KH" >/dev/null 2>&1 || true
     echo "  [install] virt-install: $VM_NAME ($VM_VCPUS vCPU, $VM_MEMMIB MiB, $MEDIA_LV raw passthrough)"
     VI_CORE=(--connect qemu:///system --name "$VM_NAME" --memory "$VM_MEMMIB" \
@@ -958,7 +994,7 @@ if [ "$SSH_UP" -eq 0 ]; then
     echo "  *** WARN: SSH never came up in 10 min (still cloud-init'ing packages?)"
     echo "  ***       Lowest-risk fix: wait for first boot to finish and re-run this"
     echo "  ***       script — every step above is idempotent."
-    # fix 32 — root-only host command (no sudo on HOSTNAME)
+    # fix 32 — root-only host command (no sudo on ${HOST_NAME})
     echo "  ***       Diagnose (as root): virsh console $VM_NAME (or virsh start)."
     HOLD_VM=1
 else
@@ -992,9 +1028,9 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
         HOLD_VM=1
     elif ! vmrun 'command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker'; then
         echo "  *** WARN: cloud-init done but docker is NOT present/active inside" >&2
-        echo "  ***       media-vm (fix 15). Diagnosis: run AS ROOT on HOSTNAME:" >&2
+        echo "  ***       media-vm (fix 15). Diagnosis: run AS ROOT on ${HOST_NAME}:" >&2
         echo "  ***       ssh $VM_USER@$VM_IP 'sudo systemctl status docker; dpkg -l docker.io'" >&2
-        echo "  ***       (the sudo is INSIDE the VM — its USERNAME needs it). HOLD_VM set —"
+        echo "  ***       (the sudo is INSIDE the VM — its ${SITE_USER} needs it). HOLD_VM set —"
         echo "  ***       in-VM provisioning + key harvest are skipped this run."
         HOLD_VM=1
     else
@@ -1015,7 +1051,7 @@ vm_put() {
     printf -v q_final '%q' "$final"
     # fix 45 — the staging umask 077 must NOT leak onto the destination
     # DIRECTORY: `mkdir -p` under umask 077 creates /opt/media-stack as
-    # 0700 root:root, and USERNAME then cannot `cd` into it (observed on the
+    # 0700 root:root, and ${SITE_USER} then cannot `cd` into it (observed on the
     # first run: "cd: /opt/media-stack: Permission denied" -> compose never
     # started). The dir holds a 644 compose file and a 600 root-only
     # vpn.env, so 0755 is safe and keeps the files themselves sealed.
@@ -1029,6 +1065,30 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
     else
         echo "  *** WARN: could not push phase5_compose.yaml to media-vm (SSH/upload problem)"
     fi
+    # M2 batch B2 — the pushed compose spec interpolates ${VM_IP}, ${LAN_IP}
+    # and ${LAN_SUBNET} at `docker compose` time INSIDE media-vm. Feed those
+    # values with the project-dir .env both compose v1 and v2 read
+    # automatically. Same staging path as vm_put (root-only temp, 0600), and a
+    # fail-closed token check: the file must carry the three real values, and
+    # a run where any of them is empty aborts before compose ever starts
+    # (an empty interpolation would publish the ports on a wildcard).
+    printf 'VM_IP=%s\nLAN_IP=%s\nLAN_SUBNET=%s\n' "$VM_IP" "$LAN_IP" "$LAN_SUBNET" \
+        > "$WORKDIR/compose.env"
+    if [ -n "$(printf '%s' "$VM_IP$LAN_IP$LAN_SUBNET" | tr -d '0-9./[:space:]')" ]; then
+        echo "FATAL: site values contain unexpected characters — refusing to write compose interpolation .env" >&2
+        exit 1
+    fi
+    vm_put "$WORKDIR/compose.env" 600 /opt/media-stack/.env || {
+        echo "FATAL: could not write /opt/media-stack/.env (compose interpolation values) into media-vm" >&2
+        exit 1
+    }
+    ENV_WANT="$(printf 'VM_IP=%s\nLAN_IP=%s\nLAN_SUBNET=%s\n' "$VM_IP" "$LAN_IP" "$LAN_SUBNET")"
+    ENV_GOT="$(vmrun 'sudo cat /opt/media-stack/.env 2>/dev/null')"
+    if [ "$ENV_GOT" != "$ENV_WANT" ] || printf '%s' "$ENV_GOT" | grep -q '=$'; then
+        echo "FATAL: /opt/media-stack/.env does not match the site.env values — refusing to start compose" >&2
+        exit 1
+    fi
+    echo "  [pushed]  compose interpolation values -> media-vm:/opt/media-stack/.env (600; IPs only, no secrets)"
     # fix 52 — the host vpn.env is AUTHORITATIVE once it holds real credentials.
     # Normalize its line shape in place first (AirVPN "Key = value" exports and
     # a stray space after '=' previously made every push invalid + diag red).
@@ -1066,7 +1126,7 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
             fi
         elif [ -n "$VM_VPN_SHA" ] && vmrun "test -n \"\$(sudo grep -E '^VPN_SERVICE_PROVIDER=[^[:space:]#]' $VPN_ENV_VM 2>/dev/null)\"" >/dev/null 2>&1; then
             echo "  [warn]    in-VM vpn.env holds real values while the host copy is a skeleton — left untouched"
-            # fix 32 — root-only host command (no sudo on HOSTNAME; sudo is inside VM only)
+            # fix 32 — root-only host command (no sudo on ${HOST_NAME}; sudo is inside VM only)
             echo "            (resolve manually as root: ssh -i $DEB_KEY $VM_USER@$VM_IP 'sudo editor /opt/media-stack/vpn.env')"
         else
             vm_put "$VPN_ENV_HOST" 600 "$VPN_ENV_VM" \
@@ -1114,7 +1174,7 @@ if ! grep -qE '^[[:space:]]*LABEL=media-data' /etc/fstab; then
 fi
 mount -a
 # ---- B. directory tree + ownership (fix 37: numeric PUID/PGID 1001 — the
-# stack uid has NO passwd entry and NO sudo; USERNAME (1000) stays admin-only) ----
+# stack uid has NO passwd entry and NO sudo; the admin user (1000) stays admin-only) ----
 mkdir -p /data/torrents/movies /data/torrents/music /data/torrents/tv \
          /data/media/movies /data/media/music /data/media/tv \
          /data/config/{gluetun,qbittorrent,prowlarr,radarr,lidarr,sonarr,bazarr,jellyfin,jellyfin-cache,jellyseerr}
@@ -1666,7 +1726,36 @@ for root in $ROOTS; do
 
         P="$(plan "$f" "${f##*.}")"
         case "$P" in *PLAN_OK=1*) ;; *) log "skip(probe): $f"; continue ;; esac
-        eval "$P"
+        # P8-A2 — strict parse of the plan output: NEVER feed it to a shell
+        # parser. $P is derived from file metadata (mkv tags), so a hostile
+        # language/codec tag must not become code. Only the exact PLAN_* keys
+        # plan() emits can be set, and each value must match its class —
+        # PLAN_LANG/PLAN_CODEC: [A-Za-z0-9_.-] ("und", "es-419", "aac_lc"),
+        # PLAN_SUBIDX: digits and commas, every other key: digits — or it is
+        # cleared. Any other line in the stream is ignored. The unset stops a
+        # partial stream from inheriting the previous file's plan.
+        unset PLAN_LANG PLAN_CODEC PLAN_INDEX PLAN_VIDX PLAN_COPY PLAN_SUBS \
+              PLAN_SUBKEEP PLAN_SUBDROP PLAN_UNCARRY PLAN_SUBIDX PLAN_AUDIO \
+              PLAN_NEED PLAN_OK
+        while IFS='=' read -r k v; do
+            case "$k" in
+                PLAN_LANG|PLAN_CODEC)
+                    [[ "$v" =~ ^[A-Za-z0-9_.-]*$ ]] || v=""
+                    ;;
+                PLAN_SUBIDX)
+                    [[ "$v" =~ ^[0-9,]*$ ]] || v=""
+                    ;;
+                PLAN_INDEX|PLAN_VIDX|PLAN_COPY|PLAN_SUBS|PLAN_SUBKEEP|PLAN_SUBDROP|PLAN_UNCARRY|PLAN_AUDIO|PLAN_NEED|PLAN_OK)
+                    [[ "$v" =~ ^[0-9]+$ ]] || v=""
+                    ;;
+                *) continue ;;
+            esac
+            printf -v "$k" '%s' "$v"
+        done <<<"$P"
+        # the parsed value must agree with the raw substring gate above: a
+        # hostile tag could plant "PLAN_OK=1" inside another (now rejected)
+        # value, so only what the whitelist parser accepted counts.
+        [ "${PLAN_OK:-}" = "1" ] || { log "skip(probe): $f"; continue; }
         if [ "$PLAN_NEED" = "0" ]; then
             printf '%s' "$sig" >"$STATE/$key"
             log "ok(already normalized): $f"
@@ -1815,8 +1904,8 @@ echo "VM_SETUP_MEDIA_NORMALIZE: installed (timer 10min + path unit; log /var/log
 # (root-only, the same source the host-side harvest greps) and is NEVER
 # copied into an env file, stdout, stderr, the log or the state: error lines
 # carry the URL PATH and the HTTP status only, never headers, never the key.
-cat >/etc/media-research.env <<'MEDRESEOF'
-RADARR_URL=http://VM_IP:7878
+cat >/etc/media-research.env <<MEDRESEOF
+RADARR_URL=http://${VM_IP}:7878
 MEDIA_RESEARCH_STATE=/var/lib/media-research/state.json
 MEDRESEOF
 chown root:root /etc/media-research.env
@@ -2045,7 +2134,7 @@ LOG = "/var/log/media-research.log"          # shared log file (append-only)
 RENAME_LOG = os.environ.get("MEDIA_RENAME_LOG") or "/var/log/media-rename.log"
 STATE = os.environ.get("MEDIA_RENAME_STATE") or "/var/lib/media-rename"
 RADARR_CFG = os.environ.get("MEDIA_RENAME_RADARR_CFG") or "/data/config/radarr/config.xml"
-RADARR_URL = (os.environ.get("MEDIA_RENAME_RADARR_URL") or "http://VM_IP:7878").rstrip("/")
+RADARR_URL = (os.environ.get("MEDIA_RENAME_RADARR_URL") or "http://__SITE_VM_IP__:7878").rstrip("/")
 KEY = None                                   # populated from config.xml at start
 
 
@@ -2658,6 +2747,14 @@ if __name__ == "__main__":
     except Exception as e:
         fail("unhandled: %s" % str(e)[:300])
 MEDRENAMEEOF
+# M2 batch A — the VM IP lives in site.env (not tracked). The heredoc above is
+# quoted on purpose (python line continuations), so substitute the value into
+# the installed script here and fail closed if any token survived.
+sed -i "s/__SITE_VM_IP__/${VM_IP}/g" /usr/local/sbin/media-rename
+if grep -q '__SITE_VM_IP__' /usr/local/sbin/media-rename; then
+    echo "FATAL: VM IP substitution failed — placeholder token left in media-rename" >&2
+    exit 1
+fi
 chown root:root /usr/local/sbin/media-rename
 chmod 700 /usr/local/sbin/media-rename
 
@@ -2691,17 +2788,17 @@ systemctl enable --now media-rename.timer >/dev/null 2>&1 \
 echo "VM_SETUP_MEDIA_RENAME: installed (timer 15min after boot 10min; log /var/log/media-rename.log)"
 echo "VM_SETUP_DONE"
 VMEOF
-    vmscp "$WORKDIR/vm_setup.sh" "$VM_USER@$VM_IP:/home/USERNAME/p5_vm_setup.sh"
+    vmscp "$WORKDIR/vm_setup.sh" "$VM_USER@$VM_IP:/home/${SITE_USER}/p5_vm_setup.sh"
     # fix 14 — setup output is secret-masked before it reaches the log
-    if vmrunv 'sudo bash /home/USERNAME/p5_vm_setup.sh' 2>&1 | mask_secrets | grep -q VM_SETUP_DONE; then
+    if vmrunv "sudo bash /home/${SITE_USER}/p5_vm_setup.sh" 2>&1 | mask_secrets | grep -q VM_SETUP_DONE; then
         echo "  [done]    in-VM provisioning: /data, dir tree, qBt conf, ufw, port guards"
     else
         echo "  *** WARN: in-VM provisioning script did NOT report done — docker and"
         echo "  ***       the compose deploy below may also fail; check"
-        echo "  ***       /home/USERNAME/p5_vm_setup.sh on media-vm (stderr above)."
+        echo "  ***       /home/${SITE_USER}/p5_vm_setup.sh on media-vm (stderr above)."
         echo "  ***       Re-run phase5_apply.sh (idempotent)."
     fi
-    vmrun 'rm -f /home/USERNAME/p5_vm_setup.sh' >/dev/null 2>&1
+    vmrun "rm -f /home/${SITE_USER}/p5_vm_setup.sh" >/dev/null 2>&1
 
     # ---- fix 58 — Jellyfin image upgrade (10.10.6 -> 12.4) ----------------
     # Why: the sideloaded Samsung Tizen client of record is built against
@@ -2809,8 +2906,8 @@ migrate "$JF_WANT"
 ok "config migrated to $JF_WANT (compose starts the real container next)"
 exit 0
 JFUPEOF
-    vmscp "$WORKDIR/vm_jf_upgrade.sh" "$VM_USER@$VM_IP:/home/USERNAME/p5_jf_upgrade.sh"
-    if vmrunv 'sudo bash /home/USERNAME/p5_jf_upgrade.sh' 2>&1 | mask_secrets; then
+    vmscp "$WORKDIR/vm_jf_upgrade.sh" "$VM_USER@$VM_IP:/home/${SITE_USER}/p5_jf_upgrade.sh"
+    if vmrunv "sudo bash /home/${SITE_USER}/p5_jf_upgrade.sh" 2>&1 | mask_secrets; then
         echo "  [ok]      jellyfin image migration checked (12.4 target, backup taken when needed)"
         echo "            fix 58: 12.x requires a FULL library scan afterwards (Dashboard ->"
         echo "            Scheduled Tasks -> 'Scan Media Library'), see manual Step 10h."
@@ -2819,7 +2916,7 @@ JFUPEOF
         echo "  ***       The pre-upgrade tarball is /data/config/jellyfin-backup-*.tar.gz"
         echo "  ***       inside media-vm; fix the cause and re-run phase5_apply.sh."
     fi
-    vmrun 'rm -f /home/USERNAME/p5_jf_upgrade.sh' >/dev/null 2>&1
+    vmrun "rm -f /home/${SITE_USER}/p5_jf_upgrade.sh" >/dev/null 2>&1
 
     # ---- F. VPN start gate + compose deploy ----
     REAL_CREDS=0
@@ -2834,7 +2931,7 @@ JFUPEOF
         COMPOSE_UP="up -d"
     fi
     echo "  [install] docker compose $COMPOSE_UP (clearnet seven: prowlarr/radarr/lidarr/sonarr/bazarr/jellyfin/jellyseerr)"
-    # fix 45 — the `cd` must happen INSIDE the root shell: as USERNAME it fails
+    # fix 45 — the `cd` must happen INSIDE the root shell: as ${SITE_USER} it fails
     # whenever /opt/media-stack is not traversable (see vm_put above), and
     # `&&` then skipped compose entirely (0 containers, V6 FAIL). Running
     # `sudo sh -c 'cd ... && docker compose ...'` needs no cwd permission
@@ -2998,26 +3095,26 @@ systemctl restart media-vm-lan-guard.service >/dev/null 2>&1 || true
 if ufw status 2>/dev/null | grep -qE "^8096/tcp( on [^[:space:]]+)?[[:space:]]+ALLOW"; then
     echo "  [ok]      ufw 8096/tcp allow already present"
 else
-    ufw allow in on eno1 from 192.168.1.0/24 to any port 8096 proto tcp >/dev/null 2>&1 \
+    ufw allow in on eno1 from ${LAN_SUBNET} to any port 8096 proto tcp >/dev/null 2>&1 \
         && echo "  [ok]      ufw allow: LAN -> :8096/tcp (Jellyfin HTTP)"
 fi
 if ufw status 2>/dev/null | grep -qE "^7359/udp( on [^[:space:]]+)?[[:space:]]+ALLOW"; then
     echo "  [ok]      ufw 7359/udp allow already present"
 else
-    ufw allow in on eno1 from 192.168.1.0/24 to any port 7359 proto udp >/dev/null 2>&1 \
+    ufw allow in on eno1 from ${LAN_SUBNET} to any port 7359 proto udp >/dev/null 2>&1 \
         && echo "  [ok]      ufw allow: LAN -> :7359/udp (discovery beat)"
 fi
 # ======================================================================
 # fix 52 — Family requests UI (Step 8 / Option A2): host Caddy terminates TLS
-# on HOST_LAN_IP:8443 (internal CA "Family Media CA") and reverse-proxies to
-# Jellyseerr at VM_IP:5055. Caddy replaces Ubuntu's default :80 site
+# on ${LAN_IP}:8443 (internal CA "Family Media CA") and reverse-proxies to
+# Jellyseerr at ${VM_IP}:5055. Caddy replaces Ubuntu's default :80 site
 # BEFORE it is (re)started; admin off + auto_https disable_redirects keep it
 # away from :2019 and :80. The LAN-subnet-only ufw row is the only exposure.
 CADDYFILE=/etc/caddy/Caddyfile
 CADDY_DROPIN=/etc/systemd/system/caddy.service.d/phase5.conf
 CADDY_ROOT_CA=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
 install -d -m 0755 -o root -g root /etc/caddy /etc/systemd/system/caddy.service.d
-cat >"$CADDYFILE" <<'CADDYEOF'
+cat >"$CADDYFILE" <<CADDYEOF
 {
     admin off
     auto_https disable_redirects
@@ -3029,8 +3126,8 @@ cat >"$CADDYFILE" <<'CADDYEOF'
     }
 }
 
-https://HOSTNAME.local:8443, https://HOST_LAN_IP:8443 {
-    bind HOST_LAN_IP
+https://${HOST_NAME}.local:8443, https://${LAN_IP}:8443 {
+    bind ${LAN_IP}
     tls internal
     header {
         Strict-Transport-Security "max-age=31536000"
@@ -3038,19 +3135,19 @@ https://HOSTNAME.local:8443, https://HOST_LAN_IP:8443 {
         X-Frame-Options "SAMEORIGIN"
         Referrer-Policy "same-origin"
     }
-    reverse_proxy VM_IP:5055
+    reverse_proxy ${VM_IP}:5055
 }
 CADDYEOF
 chown root:root "$CADDYFILE"; chmod 0644 "$CADDYFILE"
 # fix 52 — boot-safe ordering for a .service unit (unlike a .socket, ordering a
 # service after network-online.target is legal) + an IP-level sandbox that can
 # reach ONLY loopback, the LAN subnet and the Jellyseerr address.
-cat >"$CADDY_DROPIN" <<'CADDYUNITEOF'
+cat >"$CADDY_DROPIN" <<CADDYUNITEOF
 [Unit]
 After=network-online.target libvirtd.service
 Wants=network-online.target
 # fix 88 — same late-DHCP race as the discovery relay: Caddy binds
-# HOST_LAN_IP:8443 and on the 2026-11-19 boot the address appeared ~20 s after
+# ${LAN_IP}:8443 and on the 2026-11-19 boot the address appeared ~20 s after
 # network-online.target, so it failed 8 times. Restart=on-failure already
 # recovers, but the default start limit can stop it permanently on a slower
 # lease; the retry loop is deliberately not rate-limited (diag still fails on
@@ -3063,7 +3160,7 @@ PrivateTmp=yes
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 IPAddressDeny=any
-IPAddressAllow=127.0.0.0/8 192.168.1.0/24 VM_IP
+IPAddressAllow=127.0.0.0/8 ${LAN_SUBNET} ${VM_IP}
 Restart=on-failure
 RestartSec=3
 CADDYUNITEOF
@@ -3071,7 +3168,7 @@ chown root:root "$CADDY_DROPIN"; chmod 0644 "$CADDY_DROPIN"
 if ufw status 2>/dev/null | grep -qE "^8443/tcp( on [^[:space:]]+)?[[:space:]]+ALLOW"; then
     echo "  [ok]      ufw 8443/tcp allow already present"
 else
-    ufw allow in on eno1 from 192.168.1.0/24 to any port 8443 proto tcp >/dev/null 2>&1 \
+    ufw allow in on eno1 from ${LAN_SUBNET} to any port 8443 proto tcp >/dev/null 2>&1 \
         && echo "  [ok]      ufw allow: LAN -> :8443/tcp (family requests UI via Caddy)"
 fi
 systemctl daemon-reload
@@ -3081,31 +3178,31 @@ if systemctl is-active --quiet caddy; then
 else
     systemctl start caddy 2>/dev/null || true
 fi
-echo "  [ok]      caddy configured: bind HOST_LAN_IP:8443 -> VM_IP:5055 (tls internal)"
+echo "  [ok]      caddy configured: bind ${LAN_IP}:8443 -> ${VM_IP}:5055 (tls internal)"
 # fix 52 — one probe initializes the local PKI on first run, then export the CA
 # root so family devices can trust the bookmark without a warning.
-curl -ksI -m 5 "https://HOST_LAN_IP:8443/" >/dev/null 2>&1 || true
+curl -ksI -m 5 "https://${LAN_IP}:8443/" >/dev/null 2>&1 || true
 for _i in $(seq 1 15); do
     [ -f "$CADDY_ROOT_CA" ] && break
     sleep 1
-    curl -ksI -m 3 "https://HOST_LAN_IP:8443/" >/dev/null 2>&1 || true
+    curl -ksI -m 3 "https://${LAN_IP}:8443/" >/dev/null 2>&1 || true
 done
 if [ -f "$CADDY_ROOT_CA" ]; then
     install -m 0644 -o root -g root "$CADDY_ROOT_CA" /etc/media-vm/family-media-ca.crt
     echo "  [ok]      local CA exported: /etc/media-vm/family-media-ca.crt (import on family devices)"
 else
-    echo "  *** WARN: $CADDY_ROOT_CA not present yet — open https://HOST_LAN_IP:8443 once"
+    echo "  *** WARN: $CADDY_ROOT_CA not present yet — open https://${LAN_IP}:8443 once"
     echo "  ***       (or re-run apply) and the root CA will be exported automatically."
 fi
 # socket-proxyd: binds the LAN IP only; forwards TCP to the VM
 sub "writing $PROXY_SOCKET + $PROXY_SERVICE"
-cat >"$PROXY_SOCKET" <<'SOKEOF'
+cat >"$PROXY_SOCKET" <<SOKEOF
 [Unit]
-Description=Jellyfin LAN proxy listener (HOST_LAN_IP:8096 -> media-vm 8096)
+Description=Jellyfin LAN proxy listener (${LAN_IP}:8096 -> media-vm 8096)
 
 [Socket]
 # Pin to the LAN address - never a wildcard.  The ONLY port media exposes.
-ListenStream=HOST_LAN_IP:8096
+ListenStream=${LAN_IP}:8096
 ReusePort=yes
 Backlog=100
 # fix 50 — bind before DHCP assigns the LAN IP; packets are delivered once it
@@ -3118,7 +3215,7 @@ FreeBind=yes
 [Install]
 WantedBy=sockets.target
 SOKEOF
-cat >"$PROXY_SERVICE" <<'SVCEOF'
+cat >"$PROXY_SERVICE" <<SVCEOF
 [Unit]
 Description=Jellyfin LAN proxy relay (systemd-socket-proxyd)
 Requires=jellyfin-lan-proxy.socket
@@ -3127,7 +3224,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd VM_IP:8096
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd ${VM_IP}:8096
 DynamicUser=yes
 ProtectHome=yes
 PrivateTmp=yes
@@ -3138,7 +3235,7 @@ RestrictAddressFamilies=AF_INET AF_UNIX
 # fix 21 — IP-level sandbox: this relay may talk ONLY to the local LAN
 # subnet and the media-vm bridge address (deny-by-default).
 IPAddressDeny=any
-IPAddressAllow=192.168.1.0/24 VM_IP
+IPAddressAllow=${LAN_SUBNET} ${VM_IP}
 Restart=on-failure
 RestartSec=5
 
@@ -3147,26 +3244,26 @@ WantedBy=multi-user.target
 SVCEOF
 chown root:root "$PROXY_SOCKET" "$PROXY_SERVICE"; chmod 644 "$PROXY_SOCKET" "$PROXY_SERVICE"
 # best-effort discovery relay (UDP 7359): TV finds Jellyfin automatically; if
-# it does not, enter http://HOST_LAN_IP:8096 manually in the TV app.
+# it does not, enter http://${LAN_IP}:8096 manually in the TV app.
 # fix 20 — the compose spec (canonical source: /usr/local/sbin/phase5/
-# phase5_compose.yaml) sets JELLYFIN_PublishedServerUrl=http://HOST_LAN_IP:8096
+# phase5_compose.yaml) sets JELLYFIN_PublishedServerUrl=http://${LAN_IP}:8096
 # on the jellyfin service: without it the discovery response advertises the
-# VM-internal VM_IP, which LAN clients cannot reach.
+# VM-internal ${VM_IP}, which LAN clients cannot reach.
 # fix 31 — DISCOVERY_MODE=pinned|broadcast (default: pinned):
-#   * pinned: binds HOST_LAN_IP:7359/udp (clients must enter
-#     http://HOST_LAN_IP:8096 manually because a socket bound to a unicast IP
+#   * pinned: binds ${LAN_IP}:7359/udp (clients must enter
+#     http://${LAN_IP}:8096 manually because a socket bound to a unicast IP
 #     on Linux does not receive 255.255.255.255:7359 limited-broadcast packets).
 #   * broadcast: binds 0.0.0.0:7359/udp so LAN broadcast auto-discovery works,
-#     restricted by `ufw allow in on eno1 from 192.168.1.0/24 to any port 7359 proto udp`
-#     plus systemd `IPAddressDeny=any` and `IPAddressAllow=192.168.1.0/24 VM_IP`.
+#     restricted by `ufw allow in on eno1 from ${LAN_SUBNET} to any port 7359 proto udp`
+#     plus systemd `IPAddressDeny=any` and `IPAddressAllow=${LAN_SUBNET} ${VM_IP}`.
 case "$DISCOVERY_MODE" in
     pinned)
-        DISCO_BIND_ARG="bind=HOST_LAN_IP"
-        DISCO_EXEC="/usr/bin/socat -T15 UDP4-LISTEN:7359,bind=HOST_LAN_IP,reuseaddr,fork UDP4:VM_IP:7359"
+        DISCO_BIND_ARG="bind=${LAN_IP}"
+        DISCO_EXEC="/usr/bin/socat -T15 UDP4-LISTEN:7359,bind=${LAN_IP},reuseaddr,fork UDP4:${VM_IP}:7359"
         ;;
     broadcast)
         DISCO_BIND_ARG="bind=0.0.0.0"
-        DISCO_EXEC="/usr/bin/socat -T15 UDP4-LISTEN:7359,bind=0.0.0.0,reuseaddr,fork UDP4:VM_IP:7359"
+        DISCO_EXEC="/usr/bin/socat -T15 UDP4-LISTEN:7359,bind=0.0.0.0,reuseaddr,fork UDP4:${VM_IP}:7359"
         ;;
     *)
         echo "FATAL: invalid DISCOVERY_MODE='$DISCOVERY_MODE' (must be 'pinned' or 'broadcast')" >&2
@@ -3178,7 +3275,7 @@ cat >"$DISCO_SERVICE" <<DISCEOF
 Description=Jellyfin LAN discovery relay (7359/udp -> media-vm 7359, socat, mode=$DISCOVERY_MODE)
 After=network-online.target libvirtd.service
 Wants=network-online.target
-# fix 88 — the relay pins HOST_LAN_IP:7359, and on 2026-11-19 the DHCP address did
+# fix 88 — the relay pins ${LAN_IP}:7359, and on 2026-11-19 the DHCP address did
 # not exist until ~20 s AFTER network-online.target was reached: socat exited
 # with "Cannot assign requested address" and systemd restarted it 5 times. The
 # default start limit (5 starts / 10 s) is one slow DHCP lease away from leaving
@@ -3201,7 +3298,7 @@ NoNewPrivileges=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 # fix 21 + fix 31 — IP-level sandbox for the discovery relay (deny-by-default)
 IPAddressDeny=any
-IPAddressAllow=192.168.1.0/24 VM_IP
+IPAddressAllow=${LAN_SUBNET} ${VM_IP}
 Restart=on-failure
 RestartSec=5
 
@@ -3295,7 +3392,7 @@ systemctl is-enabled --quiet libvirtd >/dev/null 2>&1 && pass "libvirtd enabled 
 for t in virsh virt-install qemu-img cloud-localds genisoimage socat; do
     command -v "$t" >/dev/null 2>&1 && pass "tool present: $t" || fail "tool missing: $t"
 done
-# fix 52 — Caddy terminates TLS for the family requests UI on HOST_LAN_IP:8443
+# fix 52 — Caddy terminates TLS for the family requests UI on ${LAN_IP}:8443
 command -v caddy >/dev/null 2>&1 && pass "tool present: caddy (fix 52 family requests TLS terminator)" \
                                   || fail "tool missing: caddy"
 if command -v docker >/dev/null 2>&1; then
@@ -3416,16 +3513,16 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
     # (mount shape asserted above via findmnt SOURCE; the by-id serial check
     # is the ground truth for WHICH disk /data lives on)
     ODIRS="$(vmrun "stat -c '%u:%g' /data 2>/dev/null" 2>/dev/null)"
-    [ "$ODIRS" = "1001:1001" ] && pass "/data owned 1001:1001 (stack PUID/PGID — no sudo, not USERNAME)" || fail "/data ownership: '$ODIRS' (want 1001:1001)"
+    [ "$ODIRS" = "1001:1001" ] && pass "/data owned 1001:1001 (stack PUID/PGID — no sudo, not ${SITE_USER})" || fail "/data ownership: '$ODIRS' (want 1001:1001)"
     # fix 43 — prove the stack uid really is account-less INSIDE the VM (host
     # uid 1001 is the unrelated 'hermes' service account; namespaces are
     # separate only as long as the guest has no passwd entry for 1001).
     U1001="$(vmrun "getent passwd 1001 2>/dev/null" 2>/dev/null)"
     [ -z "$U1001" ] && pass "guest has NO passwd entry for uid 1001 (numeric stack uid — fix 43)" \
                     || fail "guest uid 1001 is a real account: $U1001"
-    JUID="$(vmrun "id -u USERNAME 2>/dev/null" 2>/dev/null)"
-    [ "$JUID" = "1000" ] && pass "guest USERNAME is uid 1000 (admin/login only)" \
-                         || fail "guest USERNAME uid: '$JUID' (want 1000)"
+    JUID="$(vmrun "id -u ${SITE_USER} 2>/dev/null" 2>/dev/null)"
+    [ "$JUID" = "1000" ] && pass "guest ${SITE_USER} is uid 1000 (admin/login only)" \
+                         || fail "guest ${SITE_USER} uid: '$JUID' (want 1000)"
     XDIRS="$(vmrun "ls /data" 2>/dev/null)"
     echo "  /data contents: ${XDIRS:-<none>}"
     echo "$XDIRS" | grep -qE 'torrents' && echo "$XDIRS" | grep -qE 'media' \
@@ -3492,19 +3589,25 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
     # fix 58 — the image pin is only real if the RUNNING container carries it.
     # 10.10.6 + the sideloaded jellyfin-web 12.z Tizen client fails every play
     # request before PlaybackInfo, so a silent-green apply must be impossible.
+    # Digest-pinned compose: docker records EITHER the tag ref (pre-pin
+    # containers) OR the exact digest ref; both refs below are the pin of
+    # record, nothing else matches.
     JF_IMG="$(vmrun "sudo docker inspect -f '{{.Config.Image}}' jellyfin 2>/dev/null" 2>/dev/null)"
-    if [ "$JF_IMG" = "jellyfin/jellyfin:12.4" ]; then
+    if [ "$JF_IMG" = "jellyfin/jellyfin:12.4" ] \
+       || [ "$JF_IMG" = "jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771" ]; then
         pass "jellyfin runs the pinned 12.4 image (12.z Tizen client match — fix 58)"
     else
-        fail "jellyfin image='${JF_IMG:-absent}' (want jellyfin/jellyfin:12.4 — fix 58)"
+        fail "jellyfin image='${JF_IMG:-absent}' (want jellyfin/jellyfin:12.4 or its digest — fix 58)"
     fi
     # fix 60 — a stale Bazarr is invisible until subtitles fail: OpenSubtitles.com
     # answers HTTP 426 to anything below 1.5.4, so verify the RUNNING image.
+    # Accepts the tag ref (pre-pin containers) or the exact digest ref.
     BAZ_IMG="$(vmrun "sudo docker inspect -f '{{.Config.Image}}' bazarr 2>/dev/null" 2>/dev/null)"
-    if [ "$BAZ_IMG" = "lscr.io/linuxserver/bazarr:1.5.6" ]; then
+    if [ "$BAZ_IMG" = "lscr.io/linuxserver/bazarr:1.5.6" ] \
+       || [ "$BAZ_IMG" = "lscr.io/linuxserver/bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a" ]; then
         pass "bazarr runs the pinned 1.5.6 image (>=1.5.4 required by OpenSubtitles.com — fix 60)"
     else
-        fail "bazarr image='${BAZ_IMG:-absent}' (want lscr.io/linuxserver/bazarr:1.5.6 — fix 60)"
+        fail "bazarr image='${BAZ_IMG:-absent}' (want lscr.io/linuxserver/bazarr:1.5.6 or its digest — fix 60)"
     fi
     JF_VER=""
     for _i in $(seq 1 15); do
@@ -3550,19 +3653,19 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
         fi
     fi
     PORTS="$(vmrun "sudo docker ps --format '{{.Ports}}'" 2>/dev/null | tr '\n' ' ')"
-    if echo "$PORTS" | grep -Fq 'VM_IP'; then
-        pass "container ports bound toward VM_IP (never the LAN)"
+    if echo "$PORTS" | grep -Fq "$VM_IP"; then
+        pass "container ports bound toward $VM_IP (never the LAN)"
     else
-        note "no VM_IP bind text found in docker ps — verify each mapping below"
+        note "no $VM_IP bind text found in docker ps — verify each mapping below"
         echo "  ports: $PORTS"
     fi
     if echo "$PORTS" | grep -qE '0\.0\.0\.0'; then
-        fail "a container port is published on 0.0.0.0 (must always bind VM_IP)"
+        fail "a container port is published on 0.0.0.0 (must always bind $VM_IP)"
     else
         pass "no 0.0.0.0 published ports"
     fi
     if echo "$PORTS" | grep -Fq '[::]'; then
-        fail "a container port is published on [::] (IPv6 wildcard — must bind VM_IP)"
+        fail "a container port is published on [::] (IPv6 wildcard — must bind $VM_IP)"
     else
         pass "no [::] (IPv6 wildcard) published ports"
     fi
@@ -3604,7 +3707,7 @@ fi
 
 sub "V8 — LAN exposure: Jellyfin :8096 (+7359) and family UI :8443; *arr/qBt stay off-LAN"
 if systemctl is-active --quiet jellyfin-lan-proxy.socket; then
-    pass "jellyfin-lan-proxy.socket active (LISTEN pinned to HOST_LAN_IP:8096)"
+    pass "jellyfin-lan-proxy.socket active (LISTEN pinned to ${LAN_IP}:8096)"
 else
     fail "jellyfin-lan-proxy.socket NOT active — LAN has no Jellyfin surface"
 fi
@@ -3650,8 +3753,8 @@ else
     note "in-VM torrent-port-guard script/unit checks skipped (SSH down)"
 fi
 ls -la "$PROXY_SOCKET" "$PROXY_SERVICE" "$DISCO_SERVICE" 2>/dev/null
-if grep -qF 'ListenStream=HOST_LAN_IP:8096' "$PROXY_SOCKET"; then
-    pass "$PROXY_SOCKET pins ListenStream HOST_LAN_IP:8096 (never a wildcard)"
+if grep -qF "ListenStream=${LAN_IP}:8096" "$PROXY_SOCKET"; then
+    pass "$PROXY_SOCKET pins ListenStream ${LAN_IP}:8096 (never a wildcard)"
 else
     fail "$PROXY_SOCKET does not pin the LAN-only listen"
 fi
@@ -3668,25 +3771,25 @@ if grep -qF 'FreeBind=yes' "$PROXY_SOCKET" 2>/dev/null; then
 else
     fail "$PROXY_SOCKET missing FreeBind=yes (pre-DHCP bind race — fix 50)"
 fi
-if grep -qF 'ExecStart=/usr/lib/systemd/systemd-socket-proxyd VM_IP:8096' "$PROXY_SERVICE"; then
-    pass "$PROXY_SERVICE forwards HOST_LAN_IP:8096 -> VM_IP:8096"
+if grep -qF "ExecStart=/usr/lib/systemd/systemd-socket-proxyd ${VM_IP}:8096" "$PROXY_SERVICE"; then
+    pass "$PROXY_SERVICE forwards ${LAN_IP}:8096 -> ${VM_IP}:8096"
 else
     fail "$PROXY_SERVICE does not forward to the VM correctly"
 fi
 H8096="$(ss -tlnH 'sport = :8096' 2>/dev/null | awk '{print $4}' | sort -u)"
 echo "  host 8096 listeners: ${H8096:-<none>}"
-[ "$H8096" = "HOST_LAN_IP:8096" ] && pass "exactly one 8096 listener, the pinned LAN IP" \
+[ "$H8096" = "${LAN_IP}:8096" ] && pass "exactly one 8096 listener, the pinned LAN IP" \
                                      || fail "unexpected 8096 listener set: '$H8096'"
 # fix 9 + fix 31 — the socat discovery relay listener check matches the active
-# DISCOVERY_MODE (pinned -> HOST_LAN_IP:7359; broadcast -> 0.0.0.0:7359 with
+# DISCOVERY_MODE (pinned -> ${LAN_IP}:7359; broadcast -> 0.0.0.0:7359 with
 # UFW + systemd IPAddressDeny/IPAddressAllow restrictions).
 H7359="$(ss -ulnH 'sport = :7359' 2>/dev/null | awk '{print $4}' | sort -u)"
 echo "  host 7359/udp listeners (DISCOVERY_MODE=$DISCOVERY_MODE): ${H7359:-<none>}"
 if [ "$DISCOVERY_MODE" = "pinned" ]; then
-    if [ "$H7359" = "HOST_LAN_IP:7359" ]; then
-        pass "exactly one 7359/udp listener, pinned to HOST_LAN_IP:7359 (DISCOVERY_MODE=pinned)"
+    if [ "$H7359" = "${LAN_IP}:7359" ]; then
+        pass "exactly one 7359/udp listener, pinned to ${LAN_IP}:7359 (DISCOVERY_MODE=pinned)"
     else
-        fail "unexpected 7359/udp listener set for DISCOVERY_MODE=pinned: '$H7359' (want HOST_LAN_IP:7359)"
+        fail "unexpected 7359/udp listener set for DISCOVERY_MODE=pinned: '$H7359' (want ${LAN_IP}:7359)"
     fi
 elif [ "$DISCOVERY_MODE" = "broadcast" ]; then
     case "$H7359" in
@@ -3695,15 +3798,15 @@ elif [ "$DISCOVERY_MODE" = "broadcast" ]; then
     esac
     if [ "$BROADCAST_LISTEN" -eq 1 ] \
        && grep -Fq 'IPAddressDeny=any' "$DISCO_SERVICE" 2>/dev/null \
-       && grep -Fq 'IPAddressAllow=192.168.1.0/24 VM_IP' "$DISCO_SERVICE" 2>/dev/null \
-       && ufw status 2>/dev/null | grep -qE '^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'; then
+       && grep -Fq "IPAddressAllow=${LAN_SUBNET} ${VM_IP}" "$DISCO_SERVICE" 2>/dev/null \
+       && ufw status 2>/dev/null | grep -qE "^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"; then
         pass "7359/udp listener bound to 0.0.0.0:7359 with UFW + systemd IPAddressAllow/Deny restrictions (DISCOVERY_MODE=broadcast)"
     else
         fail "unexpected 7359/udp listener or missing UFW/IPAddressAllow restriction for DISCOVERY_MODE=broadcast: '$H7359'"
     fi
 fi
-if curl -s -m 8 -o /dev/null -w '%{http_code}' "http://HOST_LAN_IP:8096/System/Info/Public" 2>/dev/null | grep -q 200; then
-    pass "GET http://HOST_LAN_IP:8096/System/Info/Public -> 200 (Jellyfin reaches the LAN)"
+if curl -s -m 8 -o /dev/null -w '%{http_code}' "http://${LAN_IP}:8096/System/Info/Public" 2>/dev/null | grep -q 200; then
+    pass "GET http://${LAN_IP}:8096/System/Info/Public -> 200 (Jellyfin reaches the LAN)"
 else
     note "Jellyfin HTTP probe returned non-200 (containers still pulling? Check docker ps)"
 fi
@@ -3711,19 +3814,19 @@ fi
 if systemctl is-active --quiet caddy; then
     pass "caddy.service active (family requests TLS terminator)"
 else
-    fail "caddy.service NOT active — https://HOST_LAN_IP:8443 is down"
+    fail "caddy.service NOT active — https://${LAN_IP}:8443 is down"
 fi
 if [ -f /etc/caddy/Caddyfile ] \
-   && grep -qF 'bind HOST_LAN_IP' /etc/caddy/Caddyfile \
+   && grep -qF "bind ${LAN_IP}" /etc/caddy/Caddyfile \
    && grep -qF 'admin off' /etc/caddy/Caddyfile \
    && grep -qF 'auto_https disable_redirects' /etc/caddy/Caddyfile; then
-    pass "/etc/caddy/Caddyfile pins bind HOST_LAN_IP, admin off, auto_https disable_redirects"
+    pass "/etc/caddy/Caddyfile pins bind ${LAN_IP}, admin off, auto_https disable_redirects"
 else
     fail "/etc/caddy/Caddyfile missing or not pinned (bind/admin off/disable_redirects)"
 fi
 H8443="$(ss -tlnH 'sport = :8443' 2>/dev/null | awk '{print $4}' | sort -u)"
 echo "  host 8443 listeners: ${H8443:-<none>}"
-[ "$H8443" = "HOST_LAN_IP:8443" ] && pass "exactly one 8443 listener, pinned to the LAN IP" \
+[ "$H8443" = "${LAN_IP}:8443" ] && pass "exactly one 8443 listener, pinned to the LAN IP" \
                                      || fail "unexpected 8443 listener set: '$H8443'"
 CADDY_STRAY=0
 for P in 80 443 2019; do
@@ -3734,11 +3837,11 @@ for P in 80 443 2019; do
     fi
 done
 [ "$CADDY_STRAY" -eq 0 ] && pass "no host listeners on :80, :443 or :2019 (Caddy never binds them)"
-CADDY_CODE="$(curl -ks -m 8 -o /dev/null -w '%{http_code}' "https://HOST_LAN_IP:8443/" 2>/dev/null || true)"
-echo "  LAN relay https://HOST_LAN_IP:8443/ -> HTTP ${CADDY_CODE:-<none>}"
+CADDY_CODE="$(curl -ks -m 8 -o /dev/null -w '%{http_code}' "https://${LAN_IP}:8443/" 2>/dev/null || true)"
+echo "  LAN relay https://${LAN_IP}:8443/ -> HTTP ${CADDY_CODE:-<none>}"
 case "$CADDY_CODE" in
-    200|302|307) pass "https://HOST_LAN_IP:8443 answers HTTP $CADDY_CODE (Jellyseerr via Caddy)" ;;
-    *)           fail "https://HOST_LAN_IP:8443 -> HTTP ${CADDY_CODE:-<none>} (want 200/302/307)" ;;
+    200|302|307) pass "https://${LAN_IP}:8443 answers HTTP $CADDY_CODE (Jellyseerr via Caddy)" ;;
+    *)           fail "https://${LAN_IP}:8443 -> HTTP ${CADDY_CODE:-<none>} (want 200/302/307)" ;;
 esac
 if [ -f /etc/media-vm/family-media-ca.crt ]; then
     pass "/etc/media-vm/family-media-ca.crt present (import on family devices to trust :8443)"
@@ -3757,7 +3860,7 @@ done
 [ "$ARRLEAK" -eq 0 ] && pass "*arr/qBt listener leak-absent on the host (vertical isolation)"
 # fix 2 — live probe: media-vm must NOT be able to pivot into the LAN. The
 # default gateway 192.168.1.1 must be UNREACHABLE from inside the VM. (A probe
-# to HOST_LAN_IP:22 or ...:8096 is NOT valid — those traverse host INPUT,
+# to ${LAN_IP}:22 or ...:8096 is NOT valid — those traverse host INPUT,
 # not FORWARD.)
 # fix 17 — the TCP connect is now the PRIMARY probe: a router that simply
 # drops ICMP does not prove isolation, so ping alone is insufficient. TCP
@@ -3796,11 +3899,11 @@ if [ "${HOLD_VM:-0}" -eq 0 ]; then
     esac
 fi
 # fix 46 — match the REAL ufw row shape, not substrings. A row created with
-# `ufw allow in on eno1 from 192.168.1.0/24 to any port 8096 proto tcp` is
-# printed as "8096/tcp on eno1   ALLOW IN   192.168.1.0/24", so:
+# `ufw allow in on eno1 from ${LAN_SUBNET} to any port 8096 proto tcp` is
+# printed as "8096/tcp on eno1   ALLOW IN   ${LAN_SUBNET}", so:
 #   * the old `eno1.*ALLOW IN.*8096` probe could never match (8096 precedes
 #     eno1) -> permanent misleading note;
-#   * the old `grep -Fq 192.168.1.0/24` was satisfied by the *SSH* row, so
+#   * the old literal-subnet grep was satisfied by the *SSH* row, so
 #     the "8096+7359 LAN only" pass could fire with no 8096 row at all;
 #   * the old wildcard probe `^8096/tcp[[:space:]]+ALLOW IN[[:space:]]+Anywhere`
 #     missed the interface form "8096/tcp on eno1 ... Anywhere".
@@ -3808,29 +3911,29 @@ fi
 UFWS="$(ufw status 2>/dev/null)"
 # (ufw prints "ALLOW" in plain `ufw status` and "ALLOW IN" in --verbose, so
 # the action regex accepts both; the interface suffix " on eno1" is optional.)
-UFW_ROW_8096='^8096/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
-UFW_ROW_7359='^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
+UFW_ROW_8096="^8096/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
+UFW_ROW_7359="^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
 # fix 52 — the family requests UI row (LAN-subnet only, no wildcard)
-UFW_ROW_8443='^8443/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
+UFW_ROW_8443="^8443/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
 UFW_ANY_ROW='^(8096/tcp|7359/udp|8443/tcp)( \(v6\))?( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)'
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_8096"; then
-    pass "ufw allows 8096/tcp from 192.168.1.0/24 only (exact row)"
+    pass "ufw allows 8096/tcp from ${LAN_SUBNET} only (exact row)"
 else
-    fail "ufw has no '8096/tcp ... ALLOW IN 192.168.1.0/24' row (LAN exposure gate)"
+    fail "ufw has no '8096/tcp ... ALLOW IN ${LAN_SUBNET}' row (LAN exposure gate)"
 fi
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_7359"; then
-    pass "ufw allows 7359/udp from 192.168.1.0/24 only (exact row)"
+    pass "ufw allows 7359/udp from ${LAN_SUBNET} only (exact row)"
 else
-    fail "ufw has no '7359/udp ... ALLOW IN 192.168.1.0/24' row (discovery relay gate)"
+    fail "ufw has no '7359/udp ... ALLOW IN ${LAN_SUBNET}' row (discovery relay gate)"
 fi
 # fix 52 — family requests UI row
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_8443"; then
-    pass "ufw allows 8443/tcp from 192.168.1.0/24 only (exact row — family requests UI)"
+    pass "ufw allows 8443/tcp from ${LAN_SUBNET} only (exact row — family requests UI)"
 else
-    fail "ufw has no '8443/tcp ... ALLOW IN 192.168.1.0/24' row (Caddy gate)"
+    fail "ufw has no '8443/tcp ... ALLOW IN ${LAN_SUBNET}' row (Caddy gate)"
 fi
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ANY_ROW"; then
-    fail "ufw has a wildcard-source 8096/7359/8443 allow (must be 192.168.1.0/24 only)"
+    fail "ufw has a wildcard-source 8096/7359/8443 allow (must be ${LAN_SUBNET} only)"
 else
     pass "no wildcard-source 8096/7359/8443 allow in ufw"
 fi
@@ -3870,7 +3973,7 @@ else
     pass "media LV unmounted on host (passthrough intact)"
 fi
 
-sub "V10 — host posture: SSH, UFW default-deny, USERNAME home, VM mgmt block"
+sub "V10 — host posture: SSH, UFW default-deny, ${SITE_USER} home, VM mgmt block"
 if [ -f /etc/ssh/sshd_config.d/01-hardening.conf ]; then
     grep -Fq 'PermitRootLogin no' /etc/ssh/sshd_config.d/01-hardening.conf \
         && grep -Fq 'PasswordAuthentication no' /etc/ssh/sshd_config.d/01-hardening.conf \
@@ -3906,32 +4009,32 @@ case "$UFW_DEF" in
 esac
 SSH_L22="$(ss -tlnH 'sport = :22' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' '|')"
 echo "  ssh listeners: ${SSH_L22:-<none>}"
-if [ "$SSH_L22" = "127.0.0.1:22|HOST_LAN_IP:22|" ]; then
-    pass "SSH listeners unchanged (HOST_LAN_IP:22 + 127.0.0.1:22 ONLY)"
+if [ "$SSH_L22" = "127.0.0.1:22|${LAN_IP}:22|" ]; then
+    pass "SSH listeners unchanged (${LAN_IP}:22 + 127.0.0.1:22 ONLY)"
 else
     fail "SSH listener set changed: '$SSH_L22'"
 fi
-JP="$(stat -c '%U:%G %a' /home/USERNAME 2>/dev/null)"
-[ "$JP" = "USERNAME:USERNAME 750" ] && pass "/home/USERNAME is 750 USERNAME:USERNAME" || fail "/home/USERNAME: $JP"
-# the deploy key must never ride USERNAME's personal keyring
-if grep -rF --only-matching -- "$(cat "$DEB_PUB")" /home/USERNAME/.ssh/authorized_keys 2>/dev/null | grep -q .; then
-    fail "deploy key accidentally added to /home/USERNAME/.ssh/authorized_keys"
+JP="$(stat -c '%U:%G %a' "$SITE_HOME" 2>/dev/null)"
+[ "$JP" = "${SITE_USER}:${SITE_USER} 750" ] && pass "$SITE_HOME is 750 ${SITE_USER}:${SITE_USER}" || fail "$SITE_HOME: $JP"
+# the deploy key must never ride ${SITE_USER}'s personal keyring
+if grep -rF --only-matching -- "$(cat "$DEB_PUB")" "${SITE_HOME}/.ssh/authorized_keys" 2>/dev/null | grep -q .; then
+    fail "deploy key accidentally added to ${SITE_HOME}/.ssh/authorized_keys"
 else
-    pass "deploy key is host-ONLY (/etc/media-vm), not in USERNAME's keyring"
+    pass "deploy key is host-ONLY (/etc/media-vm), not in ${SITE_USER}'s keyring"
 fi
 
 # ----------------------------------------------------------------------
 # fix 12 + fix 26 (+ fix 14) — the logs stay root:root 640 in /var/log/systembuild
-# for the whole run (never chown USERNAME, never 644); USERNAME gets directory
-# traversal via `setfacl -m u:USERNAME:x "$LOGDIR"` (fallback `chgrp adm "$LOGDIR"`
-# mode 750) and file read access via `u:USERNAME:r` (fallback `root:adm 640`).
+# for the whole run (never chown ${SITE_USER}, never 644); ${SITE_USER} gets directory
+# traversal via `setfacl -m "u:${SITE_USER}:x" "$LOGDIR"` (fallback `chgrp adm "$LOGDIR"`
+# mode 750) and file read access via `u:${SITE_USER}:r` (fallback `root:adm 640`).
 grant_log_read "$LOG" "$LOG.apt" "$LOG.vi"
-if runuser -u USERNAME -- head -n1 "$LOG" >/dev/null 2>&1; then
-    pass "USERNAME can traverse $LOGDIR and read $LOG (fix 26 verified via runuser)"
+if runuser -u "$SITE_USER" -- head -n1 "$LOG" >/dev/null 2>&1; then
+    pass "${SITE_USER} can traverse $LOGDIR and read $LOG (fix 26 verified via runuser)"
 else
-    fail "USERNAME CANNOT read $LOG — check $LOGDIR traversal ACL / adm group membership (fix 26)"
+    fail "${SITE_USER} CANNOT read $LOG — check $LOGDIR traversal ACL / adm group membership (fix 26)"
 fi
-echo "  [done]    logs (root:root 640, jordan-readable): $LOG $LOG.apt $LOG.vi"
+echo "  [done]    logs (root:root 640, ${SITE_USER}-readable): $LOG $LOG.apt $LOG.vi"
 
 echo
 echo "=============================================================="
@@ -3941,15 +4044,15 @@ echo "=============================================================="
 echo
 # fix 28 — reference canonical root-owned copies in /usr/local/sbin/phase5/
 echo " Next steps:"
-echo "   1. bash /usr/local/sbin/phase5/phase5_guardrail_test.sh                      (offline, root or USERNAME)"
+echo "   1. bash /usr/local/sbin/phase5/phase5_guardrail_test.sh                      (offline, root or ${SITE_USER})"
 echo "   2. SECURITY — Jellyfin setup wizard: until the FIRST admin account is"
-echo "      created, ANY LAN device can claim http://HOST_LAN_IP:8096 —"
+echo "      created, ANY LAN device can claim http://${LAN_IP}:8096 —"
 echo "      create YOUR admin user NOW, before anything else on the LAN does."
 echo "   3. Put real VPN creds into $VPN_ENV_HOST, then re-run this script"
 echo "      — gluetun + qbittorrent start only then."
 echo "   4. bash /usr/local/sbin/phase5/phase5_diag.sh                                (live smoke, run as root)"
-echo "   5. TV: open http://HOST_LAN_IP:8096 (or discovery) in the Jellyfin app."
-echo "   6. Family requests UI: open https://HOST_LAN_IP:8443 and import"
+echo "   5. TV: open http://${LAN_IP}:8096 (or discovery) in the Jellyfin app."
+echo "   6. Family requests UI: open https://${LAN_IP}:8443 and import"
 echo "      /etc/media-vm/family-media-ca.crt once on each family device."
 echo "      Confirm AirVPN forwards port 37686 to this tunnel (else update compose"
 echo "      FIREWALL_VPN_INPUT_PORTS/TORRENTING_PORT + Session\\Port together)."

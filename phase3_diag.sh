@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # phase3_diag.sh — READ-ONLY diagnostic: why does master-key auth fail?
-# Run as root:   sudo bash /home/USERNAME/Documents/SystemBuild/phase3_diag.sh
+# Run as root:   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase3_diag.sh
 #
 # SAFETY:
 #   * Prints NO secret values — only md5 hashes, lengths, and character flags.

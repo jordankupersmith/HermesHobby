@@ -41,19 +41,34 @@ note() { echo "  [note] $*"; }
 section() { echo; echo "=============================================================="; echo " $*"; echo "=============================================================="; }
 
 # Image pins of record (must match phase5_compose.yaml exactly).
-PIN_GLUETUN="qmcgaw/gluetun:v3.40.0"
-PIN_QBT="lscr.io/linuxserver/qbittorrent:5.0.4"
-PIN_PROWL="lscr.io/linuxserver/prowlarr:1.32.2"
-PIN_RAD="lscr.io/linuxserver/radarr:5.20.2"
-PIN_LID="lscr.io/linuxserver/lidarr:2.9.6"
-PIN_SONARR="lscr.io/linuxserver/sonarr:4.0.11"
-PIN_BAZ="lscr.io/linuxserver/bazarr:1.5.6"
-PIN_JF="jellyfin/jellyfin:12.4"
-PIN_JELLY="fallenbagel/jellyseerr:2.1.0"
+# Digest-pinned: the @sha256: digest is the immutable pin of record; the
+# human-readable tag lives in an adjacent comment on the compose image line.
+PIN_GLUETUN="qmcgaw/gluetun@sha256:2b42bfa046757145a5155acece417b65b4443c8033fb88661a8e9dcf7fda5a00"
+PIN_QBT="lscr.io/linuxserver/qbittorrent@sha256:46f4e80af074fa2ffc0214fe0b7d59384748cfb34685892a53b7a3c87407a333"
+PIN_PROWL="lscr.io/linuxserver/prowlarr@sha256:d8abff6588666b96672eaf812cc3eae1fe59e28de806bb88162433eba339d42c"
+PIN_RAD="lscr.io/linuxserver/radarr@sha256:de82a83c39316ef10024a17e6d0f5238bc27347b39ce4508a633604b4f48302d"
+PIN_LID="lscr.io/linuxserver/lidarr@sha256:fe7a71b2f58dd3585eda02d5cc3eb79b20304c58a676a2bd57e7713be19a3627"
+PIN_SONARR="lscr.io/linuxserver/sonarr@sha256:6221d75e172247220c320bb340ce0ff96a09339216de52b8d861424bfc501cef"
+PIN_BAZ="lscr.io/linuxserver/bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a"
+PIN_JF="jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
+PIN_JELLY="fallenbagel/jellyseerr@sha256:af5563771964282e5bfb6a4f30b05c75c8d30661a920f0399086f575217d0573"
 
-VM_IP="VM_IP"
-LAN_IP="HOST_LAN_IP"
-LAN_SUBNET="192.168.1.0/24"
+# ---- site config (M2 batch A) ------------------------------------------------
+# This guardrail is OFFLINE: when /etc/systembuild/site.env is absent it falls
+# back to the tracked placeholder-only site.env.example next to this script and
+# still passes STRUCTURALLY — every value-grep below was converted to a strict
+# structural grep for the ${VAR} reference in the script text (never a loose
+# grep for the bare variable name), and value comparisons use the sourced var.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ] && [ -r "$SCRIPT_DIR/site.env.example" ]; then
+    SITE_ENV="$SCRIPT_DIR/site.env.example"
+fi
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
 
 section "Phase 5 guardrail test (static, offline)"
 echo " compose: $CFG"
@@ -112,7 +127,7 @@ else
 fi
 
 # ======================================================================
-section "G2 — every image is pinned (no :latest; exact tags of record)"
+section "G2 — every image is pinned BY DIGEST (no :latest; exact digests of record)"
 CHK_OK=1
 if grep -nE 'image:.*:latest' "$CFG" >/dev/null 2>&1; then
     fail "a ':latest' image tag is present in phase5_compose.yaml"
@@ -124,13 +139,31 @@ n=0
 for want in "$PIN_GLUETUN" "$PIN_QBT" "$PIN_PROWL" "$PIN_RAD" "$PIN_LID" "$PIN_SONARR" "$PIN_BAZ" "$PIN_JF" "$PIN_JELLY"; do
     n=$((n + 1))
     if grep -qF "image: $want" "$CFG"; then
-        pass "image $n pinned: $want"
+        pass "image $n pinned by digest: $want"
     else
-        fail "image pin missing/changed: $want"
+        fail "image digest pin missing/changed: $want"
         CHK_OK=0
     fi
 done
-[ "$CHK_OK" -eq 1 ] && pass "G2 complete: 9/9 image pins exact"
+# A digest pin is only real if EVERY service image carries @sha256:<64 hex>.
+# This catches a service swapped back to a mutable tag (fake pin) — count AND
+# format are asserted, so an unlisted image cannot pass silently either.
+IMG_TOTAL="$(cfg_body | grep -cE '^[[:space:]]*image:')"
+if [ "$IMG_TOTAL" = "9" ]; then
+    pass "compose declares exactly 9 service images"
+else
+    fail "expected exactly 9 service images, found $IMG_TOTAL (a service may have lost its pin)"
+    CHK_OK=0
+fi
+IMG_BAD="$(cfg_body | grep -E '^[[:space:]]*image:' | grep -vE 'image:[[:space:]]*[^[:space:]]+@sha256:[0-9a-f]{64}[[:space:]]*$' || true)"
+if [ -z "$IMG_BAD" ]; then
+    pass "9/9 service images carry @sha256:<64-hex> (no mutable tag pins remain)"
+else
+    fail "these service images are NOT digest-pinned:"
+    echo "$IMG_BAD" | sed 's/^/         /'
+    CHK_OK=0
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G2 complete: 9/9 image pins exact (digest form)"
 
 # ======================================================================
 section "G3 — torrent isolation: qbittorrent rides gluetun's netns ONLY"
@@ -201,7 +234,7 @@ fi
 # ======================================================================
 section "G4 — bind discipline: every container port is VM-side only"
 CHK_OK="$(python3 - "$CFG" <<'PYEOF' 2>/dev/null || echo "nopy"
-import sys
+import re,sys
 try:
     import yaml
     cfg = yaml.safe_load(open(sys.argv[1])) or {}
@@ -211,7 +244,12 @@ try:
         for p in (sv.get("ports") or []):
             total += 1
             sp = str(p)
-            if not sp.startswith("VM_IP:"):
+            # M2 batch B2: structural — the pinned compose-interpolation token
+            # "${VM_IP}" ONLY. A baked-in dotted-quad host is a regression (a
+            # site identifier back in the tracked file) and a wildcard was
+            # always fatal.
+            if not sp.startswith("${VM_IP}:") or sp.startswith(
+                    ("0.0.0.0:", "*:", "[::]")) or re.match(r"\d+\.\d+\.\d+\.\d+:", sp):
                 bad.append(f"{name}: {sp}")
     print("BAD:" + "|".join(bad) + f";TOTAL={total}")
 except Exception as e:
@@ -220,11 +258,14 @@ PYEOF
 )"
 case "$CHK_OK" in
     nopy)
-        # bash fallback: every ports line under a service must start with the VM IP
-        if grep -nE '^\s*-\s+"' "$CFG" | grep -E ':[0-9]+:[0-9]+/tcp"|:[0-9]+:[0-9]+/udp"' | grep -vE '"192\.168\.122\.10:' >/dev/null 2>&1; then
-            fail "a ports entry does NOT start with VM_IP (fallback path)"
+        # bash fallback: every quoted ports entry must bind the pinned
+        # compose-interpolation token "${VM_IP}" (M2 batch B2) — never a
+        # wildcard, never a baked-in dotted quad.
+        if grep -nE '^\s*-\s+"' "$CFG" | grep -E ':[0-9]+:[0-9]+/tcp"|:[0-9]+:[0-9]+/udp"' \
+           | grep -vF '"${VM_IP}:' | grep -q .; then
+            fail "a ports entry does NOT bind the ${VM_IP} token (fallback path)"
         else
-            pass "all quoted ports entries bind VM_IP (fallback path)"
+            pass "all quoted ports entries bind the ${VM_IP} token (fallback path)"
         fi
         ;;
     ERR:*)
@@ -236,7 +277,7 @@ case "$CHK_OK" in
         case "$BADS" in
             "BAD:")
                 if [ "$TOT" = "9" ]; then
-                    pass "PyYAML ports scan: every published port binds VM_IP (9/9)"
+                    pass "PyYAML ports scan: every published port binds a single pinned address (9/9)"
                 else
                     fail "published port count = $TOT (want 9: webui, 6 stack UIs, jellyseerr, jellyfin 7359/udp — fix 57)"
                 fi
@@ -465,36 +506,64 @@ grep -Fq 'for P in 8080 9696 7878 8686 8989 6767 8096 5055; do' "$APPLY" \
 [ "$CHK_OK" -eq 1 ] && pass "G8 complete: 3-layer kill switch (netns + conf + VM-level)"
 
 # ======================================================================
-section "G9 — LAN exposure: Jellyfin ONLY on HOST_LAN_IP:8096 (+7359)"
+section "G9 — LAN exposure: Jellyfin ONLY on \${LAN_IP}:8096 (+7359)"
 CHK_OK=1
-grep -Fq 'ListenStream=HOST_LAN_IP:8096' "$APPLY" \
-    && pass "socket unit ListenStream pins $LAN_IP:8096 (never wildcard)" \
-    || { fail "ListenStream missing/incorrect"; CHK_OK=0; }
-grep -Fq 'systemd-socket-proxyd VM_IP:8096' "$APPLY" \
-    && pass "socket-proxyd forwards to the VM-side Jellyfin" \
-    || { fail "socket-proxyd forwarding pin missing"; CHK_OK=0; }
-grep -Fq 'ufw allow in on eno1 from 192.168.1.0/24 to any port 8096 proto tcp' "$APPLY" \
+# M2: the ListenStream / forward pins are checked INSIDE their unit heredocs,
+# so a mutation of the unit text cannot be masked by the (similarly spelled)
+# runtime check line elsewhere in the apply.
+SOK_START="$(grep -n "<<SOKEOF" "$APPLY" | head -n1 | cut -d: -f1 || true)"
+SOKSEC=""
+if [ -n "${SOK_START:-}" ]; then
+    SOKSEC="$(sed -n "$((SOK_START+1)),/^SOKEOF$/p" "$APPLY" | sed '$d')"
+fi
+if [ -n "$SOKSEC" ] && printf '%s\n' "$SOKSEC" | grep -Fq 'ListenStream=${LAN_IP}:8096'; then
+    pass "socket unit ListenStream pins \${LAN_IP}:8096 (never wildcard)"
+else
+    fail "ListenStream missing/incorrect"
+    CHK_OK=0
+fi
+SVC_START="$(grep -n "<<SVCEOF" "$APPLY" | head -n1 | cut -d: -f1 || true)"
+SVCSEC=""
+if [ -n "${SVC_START:-}" ]; then
+    SVCSEC="$(sed -n "$((SVC_START+1)),/^SVCEOF$/p" "$APPLY" | sed '$d')"
+fi
+if [ -n "$SVCSEC" ] && printf '%s\n' "$SVCSEC" | grep -Fq 'systemd-socket-proxyd ${VM_IP}:8096'; then
+    pass "socket-proxyd forwards to the VM-side Jellyfin"
+else
+    fail "socket-proxyd forwarding pin missing"
+    CHK_OK=0
+fi
+grep -Fq 'ufw allow in on eno1 from ${LAN_SUBNET} to any port 8096 proto tcp' "$APPLY" \
     && pass "ufw: LAN subnet -> 8096/tcp" \
-    || { fail "ufw 8096 from 192.168.1.0/24 line missing"; CHK_OK=0; }
-grep -Fq 'ufw allow in on eno1 from 192.168.1.0/24 to any port 7359 proto udp' "$APPLY" \
+    || { fail "ufw 8096 from \${LAN_SUBNET} line missing"; CHK_OK=0; }
+grep -Fq 'ufw allow in on eno1 from ${LAN_SUBNET} to any port 7359 proto udp' "$APPLY" \
     && pass "ufw: LAN subnet -> 7359/udp" \
-    || { fail "ufw 7359 from 192.168.1.0/24 line missing"; CHK_OK=0; }
+    || { fail "ufw 7359 from \${LAN_SUBNET} line missing"; CHK_OK=0; }
 if grep -nE 'ufw allow .*(8080|7878|8686|6767|9696).*Anywhere' "$APPLY" | grep -q .; then
     fail "a *arr/qBt port has a wildcard-source allow (LAN leak)"
     CHK_OK=0
 else
     pass "*arr/qBt ports have NO host-side allow rule (vertical isolation)"
 fi
-grep -Fq 'socat -T15 UDP4-LISTEN:7359,bind=HOST_LAN_IP,reuseaddr,fork UDP4:VM_IP:7359' "$APPLY" \
-    && pass "7359/udp discovery relay pinned to $LAN_IP (bind= — never a wildcard)" \
+grep -Fq 'UDP4-LISTEN:7359,bind=${LAN_IP},reuseaddr,fork UDP4:${VM_IP}:7359' "$APPLY" \
+    && pass "7359/udp discovery relay pinned to \${LAN_IP} (bind= — never a wildcard)" \
     || { fail "discovery relay not pinned to the LAN IP (fix 9)"; CHK_OK=0; }
 # fix 57 — a bound relay is not a WORKING relay: the relay target must be a
 # published port, and diag must probe the responder (before fix 57 the relay
 # forwarded LAN broadcasts into a closed container port and nothing ever
 # auto-discovered the server).
-grep -Fq -- '- "VM_IP:7359:7359/udp"' "$CFG" \
-    && pass "fix 57: jellyfin publishes 7359/udp on the VM IP (discovery relay target)" \
-    || { fail "fix 57: jellyfin 7359/udp is not published — the host relay forwards into a closed port"; CHK_OK=0; }
+# M2 batch B2: the compose file binds every published port to the compose
+# interpolation token "${VM_IP}" (values fed by /opt/media-stack/.env, written
+# by phase5_apply.sh from site.env). This is now a strict STRUCTURAL check:
+# every port entry must carry exactly that token — a baked-in dotted quad is a
+# regression (a site identifier back in git) and a wildcard was always fatal.
+if grep -Fq -- '- "${VM_IP}:7359:7359/udp"' "$CFG" \
+   && ! grep -Eq -- '- "(0\.0\.0\.0|\*|\[::\]|[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}):7359:7359/udp"' "$CFG"; then
+    pass "fix 57: jellyfin publishes 7359/udp on a single pinned address (discovery relay target)"
+else
+    fail "fix 57: jellyfin 7359/udp is not published on a pinned address — the host relay forwards into a closed port"
+    CHK_OK=0
+fi
 grep -Fq 'who is JellyfinServer?' "$DIAG" \
     && grep -Fq 'UDP4:$VM_IP:7359' "$DIAG" \
     && pass "fix 57: diag probes the discovery responder on the VM side" \
@@ -515,13 +584,13 @@ grep -Fq 'jellyfin-lan-proxy.socket' "$APPLY" \
 # fix 50 — the proxy socket must not be ordered after network-online.target
 # (socket units precede basic.target => boot-time ordering cycle), and must
 # FreeBind so it can bind before DHCP assigns the pinned LAN address.
-SOK_START="$(grep -n "<<'SOKEOF'" "$APPLY" | head -n1 | cut -d: -f1 || true)"
+SOK_START="$(grep -n "<<SOKEOF" "$APPLY" | head -n1 | cut -d: -f1 || true)"
 SOKSEC=""
 if [ -n "${SOK_START:-}" ]; then
     SOKSEC="$(sed -n "$((SOK_START+1)),/^SOKEOF$/p" "$APPLY" | sed '$d')"
 fi
 if [ -z "$SOKSEC" ]; then
-    fail "jellyfin-lan-proxy socket heredoc (<<'SOKEOF') not found"; CHK_OK=0
+    fail "jellyfin-lan-proxy socket heredoc (<<SOKEOF) not found"; CHK_OK=0
 elif printf '%s\n' "$SOKSEC" | grep -qE '^(After|Wants)=.*network-online'; then
     fail "proxy SOCKET ordered After=network-online.target (boot ordering cycle)"; CHK_OK=0
 else
@@ -530,23 +599,34 @@ fi
 printf '%s\n' "$SOKSEC" | grep -Fq 'FreeBind=yes' \
     && pass "proxy socket uses FreeBind=yes (binds before DHCP assigns the LAN IP)" \
     || { fail "proxy socket missing FreeBind=yes (DHCP race at boot)"; CHK_OK=0; }
-# fix 52 — family requests UI: host Caddy TLS terminator on HOST_LAN_IP:8443
-grep -Fq 'bind HOST_LAN_IP' "$APPLY" \
-    && grep -Fq 'admin off' "$APPLY" \
-    && grep -Fq 'auto_https disable_redirects' "$APPLY" \
-    && grep -Fq 'reverse_proxy VM_IP:5055' "$APPLY" \
-    && pass "Caddyfile pins bind HOST_LAN_IP, admin off, disable_redirects, -> 5055" \
-    || { fail "Caddyfile shape missing/weakened (bind/admin off/disable_redirects/5055)"; CHK_OK=0; }
-grep -Fq 'ufw allow in on eno1 from 192.168.1.0/24 to any port 8443 proto tcp' "$APPLY" \
+# fix 52 — family requests UI: host Caddy TLS terminator on \${LAN_IP}:8443
+# M2: scoped to the CADDYEOF heredoc body, so mutating the Caddyfile text
+# cannot be masked by the runtime check line elsewhere in the apply.
+CADDY_START="$(grep -nF 'cat >"$CADDYFILE" <<CADDYEOF' "$APPLY" | head -n1 | cut -d: -f1 || true)"
+CADDYSEC=""
+if [ -n "${CADDY_START:-}" ]; then
+    CADDYSEC="$(sed -n "$((CADDY_START+1)),/^CADDYEOF$/p" "$APPLY" | sed '$d')"
+fi
+if [ -n "$CADDYSEC" ] \
+   && printf '%s\n' "$CADDYSEC" | grep -Fq 'bind ${LAN_IP}' \
+   && grep -Fq 'admin off' "$APPLY" \
+   && grep -Fq 'auto_https disable_redirects' "$APPLY" \
+   && printf '%s\n' "$CADDYSEC" | grep -Fq 'reverse_proxy ${VM_IP}:5055'; then
+    pass "Caddyfile pins bind \${LAN_IP}, admin off, disable_redirects, -> 5055"
+else
+    fail "Caddyfile shape missing/weakened (bind/admin off/disable_redirects/5055)"
+    CHK_OK=0
+fi
+grep -Fq 'ufw allow in on eno1 from ${LAN_SUBNET} to any port 8443 proto tcp' "$APPLY" \
     && pass "ufw: LAN subnet -> 8443/tcp (family requests UI)" \
-    || { fail "ufw 8443 from 192.168.1.0/24 line missing"; CHK_OK=0; }
+    || { fail "ufw 8443 from \${LAN_SUBNET} line missing"; CHK_OK=0; }
 if grep -nE 'ufw allow .*(8989|5055).*Anywhere' "$APPLY" | grep -q .; then
     fail "Sonarr/Jellyseerr has a wildcard-source allow (LAN leak)"
     CHK_OK=0
 else
     pass "sonarr/jellyseerr have NO wildcard-source host allow (VM-only)"
 fi
-grep -Fq 'IPAddressAllow=127.0.0.0/8 192.168.1.0/24 VM_IP' "$APPLY" \
+grep -Fq 'IPAddressAllow=127.0.0.0/8 ${LAN_SUBNET} ${VM_IP}' "$APPLY" \
     && pass "Caddy drop-in sandbox: IPAddressDeny=any + narrow allow-list" \
     || { fail "Caddy drop-in IP-level sandbox missing"; CHK_OK=0; }
 [ "$CHK_OK" -eq 1 ] && pass "G9 complete: LAN surface = Jellyfin + family requests UI"
@@ -611,22 +691,22 @@ fi
 grep -Fq 'docker.io' "$APPLY" && grep -Fq 'docker-compose' "$APPLY" \
     && pass "cloud-init package list gates docker.io + docker-compose (v2) + ufw + qemu-guest-agent (Debian names)" \
     || { fail "cloud-init docker package list missing/changed"; CHK_OK=0; }
-# deploy key: host-only ed25519, never USERNAME's keyring
+# deploy key: host-only ed25519, never \${SITE_USER}'s keyring
 grep -Fq 'ssh-keygen -t ed25519 -N "" -f "$DEB_KEY"' "$APPLY" \
     && pass "dedicated deploy key generated at /etc/media-vm/deploy_ed25519" \
     || { fail "deploy key generation line missing"; CHK_OK=0; }
 grep -Fq 'chmod 700 "$DEB_DIR"' "$APPLY" \
     && pass "/etc/media-vm is 700 root:root" \
     || { fail "/etc/media-vm mode line missing"; CHK_OK=0; }
-# log artifact: fix 12 (root-owned log dir, never USERNAME's home) + fix 26
-# (directory traversal ACL for USERNAME) + fix 39 (append-only, never truncated).
+# log artifact: fix 12 (root-owned log dir, never \${SITE_USER}'s home) + fix 26
+# (directory traversal ACL for \${SITE_USER}) + fix 39 (append-only, never truncated).
 grep -Fq 'LOGDIR=/var/log/systembuild' "$APPLY" \
     && grep -Fq 'LOG="$LOGDIR/phase5.out"' "$APPLY" \
     && grep -Fq 'chown root:root "$lf"' "$APPLY" \
     && grep -Fq 'chmod 640 "$lf"' "$APPLY" \
-    && grep -Fq 'setfacl -m u:USERNAME:r "$lf"' "$APPLY" \
-    && grep -Fq 'setfacl -m u:USERNAME:x "$LOGDIR"' "$APPLY" \
-    && pass "phase5.out is root:root 640 in /var/log/systembuild + u:USERNAME:r (dir u:USERNAME:x) — fixes 12/26" \
+    && grep -Fq 'setfacl -m "u:${SITE_USER}:r" "$lf"' "$APPLY" \
+    && grep -Fq 'setfacl -m "u:${SITE_USER}:x" "$LOGDIR"' "$APPLY" \
+    && pass "phase5.out is root:root 640 in /var/log/systembuild + u:\${SITE_USER}:r (dir u:\${SITE_USER}:x) — fixes 12/26" \
     || { fail "log path/ownership/ACL footwear missing"; CHK_OK=0; }
 grep -Fq 'exec > >(tee -a "$LOG") 2>&1' "$APPLY" \
     && grep -Fq '===== Phase 5 run ' "$APPLY" \
@@ -778,7 +858,7 @@ if [ -f "$DIAG" ]; then
 fi
 # fix 9 — socat pinned bind + live 7359 listener pin check
 grep -Fq "ss -ulnH 'sport = :7359'" "$APPLY" \
-    && pass "apply V8 pins the 7359/udp listener to HOST_LAN_IP (fix 9)" \
+    && pass "apply V8 pins the 7359/udp listener to \${LAN_IP} (fix 9)" \
     || { fail "7359 listener pin check missing from apply"; CHK_OK=0; }
 if [ -f "$DIAG" ]; then
     grep -Fq "ss -ulnH 'sport = :7359'" "$DIAG" \
@@ -839,13 +919,13 @@ if [ -f "$DIAG" ]; then
         && pass "diag S6 pivot probe requires the same rc=124 evidence (fix 36)" \
         || { fail "diag pivot probe not hardened"; CHK_OK=0; }
 fi
-# fix 37 — stack runs as numeric 1001; USERNAME (1000) is admin-only
+# fix 37 — stack runs as numeric 1001; \${SITE_USER} (1000) is admin-only
 grep -Fq 'chown -R 1001:1001 /data' "$APPLY" \
     && grep -Fq 'PUID=1001' "$CFG" \
     && pass "stack runs as numeric 1001 (compose PUID/PGID + /data ownership) (fix 37)" \
     || { fail "stack uid separation missing"; CHK_OK=0; }
 if grep -Fq 'PUID=1000' "$CFG" || grep -Fq 'PGID=1000' "$CFG"; then
-    fail "compose still pins the stack to USERNAME's admin uid 1000"
+    fail "compose still pins the stack to the admin user's uid 1000"
     CHK_OK=0
 else
     pass "no PUID/PGID=1000 left in the compose spec (fix 37)"
@@ -898,13 +978,13 @@ grep -Fq 'getent passwd 1001' "$APPLY" \
     && grep -Fq 'guest has NO passwd entry for uid 1001' "$APPLY" \
     && pass "apply asserts the stack uid is account-less inside the guest (fix 43)" \
     || { fail "apply guest-uid assertion missing"; CHK_OK=0; }
-grep -Fq 'id -u USERNAME' "$APPLY" \
-    && grep -Fq 'guest USERNAME is uid 1000' "$APPLY" \
-    && pass "apply asserts guest USERNAME == 1000 (admin/login only) (fix 43)" \
-    || { fail "apply guest-jordan uid assertion missing"; CHK_OK=0; }
+grep -Fq 'id -u ${SITE_USER}' "$APPLY" \
+    && grep -Fq 'guest ${SITE_USER} is uid 1000' "$APPLY" \
+    && pass "apply asserts guest \${SITE_USER} == 1000 (admin/login only) (fix 43)" \
+    || { fail "apply guest-admin-user uid assertion missing"; CHK_OK=0; }
 if [ -f "$DIAG" ]; then
     grep -Fq 'guest has NO passwd entry for uid 1001' "$DIAG" \
-        && grep -Fq 'guest USERNAME is uid 1000' "$DIAG" \
+        && grep -Fq 'guest ${SITE_USER} is uid 1000' "$DIAG" \
         && pass "diag S3 repeats both guest uid assertions (fix 43)" \
         || { fail "diag guest-uid assertions missing"; CHK_OK=0; }
 fi
@@ -938,14 +1018,14 @@ if [ -f "$DIAG" ]; then
         pass "diag no longer greps a capitalised ufw policy string (fix 44)"
     fi
 fi
-# fix 45 — a 0700 /opt/media-stack (umask 077 + mkdir -p) made USERNAME's `cd`
+# fix 45 — a 0700 /opt/media-stack (umask 077 + mkdir -p) made \${SITE_USER}'s `cd`
 # fail, so compose never ran and V6 saw zero containers.
 grep -Fq 'chmod 0755 "$(dirname "$2")"' "$APPLY" \
     && pass "vm_put makes the destination directory traversable (0755) while files stay 644/600 (fix 45)" \
     || { fail "vm_put still leaves the deploy directory 0700 root (fix 45)"; CHK_OK=0; }
 grep -Fq "sudo sh -c 'cd /opt/media-stack && (docker compose" "$APPLY" \
     && pass "compose runs with 'cd' inside the root shell (no cwd permission needed) (fix 45)" \
-    || { fail "compose still cds as USERNAME before sudo (fix 45)"; CHK_OK=0; }
+    || { fail "compose still cds as the admin user before sudo (fix 45)"; CHK_OK=0; }
 if grep -Fq 'vmrunv "cd /opt/media-stack' "$APPLY"; then
     fail "apply still cds into /opt/media-stack outside sudo (fix 45)"
     CHK_OK=0
@@ -958,7 +1038,7 @@ fi
 # wildcards.
 ROW8096="$(grep -m1 '^UFW_ROW_8096=' "$APPLY" 2>/dev/null || true)"
 case "$ROW8096" in
-    *'8096/tcp'*'(ALLOW|LIMIT)'*'( IN)?'*'192\.168\.1\.0/24'*)
+    *'8096/tcp'*'(ALLOW|LIMIT)'*'( IN)?'*'${LAN_SUBNET_RE}'*)
         pass "apply V8 exact 8096/tcp row regex (interface-optional, ALLOW/LIMIT, LAN source) (fix 46)" ;;
     *)
         fail "apply V8 8096/tcp exact-row regex missing or narrowed"
@@ -966,7 +1046,7 @@ case "$ROW8096" in
 esac
 ROW7359="$(grep -m1 '^UFW_ROW_7359=' "$APPLY" 2>/dev/null || true)"
 case "$ROW7359" in
-    *'7359/udp'*'192\.168\.1\.0/24'*)
+    *'7359/udp'*'${LAN_SUBNET_RE}'*)
         pass "apply V8 exact 7359/udp row regex present (fix 46)" ;;
     *)
         fail "apply V8 7359/udp exact-row regex missing"
@@ -980,14 +1060,14 @@ case "$ROWANY" in
         fail "apply V8 wildcard probe narrowed back to the shape-blind form"
         CHK_OK=0 ;;
 esac
-grep -Fq 'ufw allows 8096/tcp from 192.168.1.0/24 only (exact row)' "$APPLY" \
+grep -Fq 'ufw allows 8096/tcp from ${LAN_SUBNET} only (exact row)' "$APPLY" \
     && pass "apply V8 fails closed when the 8096/7359 rows are absent (fix 46)" \
     || { fail "apply V8 exact-row pass/fail text missing"; CHK_OK=0; }
-if grep -Fq 'echo "$UFWS" | grep -Fq "8096/tcp" && echo "$UFWS" | grep -Fq "192.168.1.0/24"' "$APPLY"; then
-    fail "apply V8 still uses the substring pass that the SSH row satisfies (fix 46)"
+if grep -Eq "^UFW_ROW_8096=.*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" "$APPLY"; then
+    fail "apply V8 hardcodes the LAN subnet in the row regex instead of site.env (fix 46)"
     CHK_OK=0
 else
-    pass "apply V8 no longer passes on the SSH row's 192.168.1.0/24 (fix 46)"
+    pass "apply V8 sources the row-regex LAN subnet from site.env (fix 46)"
 fi
 grep -Fq '^8096/tcp( on [^[:space:]]+)?[[:space:]]+ALLOW' "$APPLY" \
     && pass "ufw already-present probes match plain-status 'ALLOW' rows (fix 46)" \
@@ -996,7 +1076,7 @@ if [ -f "$DIAG" ]; then
     DROW8096="$(grep -m1 '^UFW_ROW_8096=' "$DIAG" 2>/dev/null || true)"
     DRAWANY="$(grep -m1 '^UFW_ANY_ROW=' "$DIAG" 2>/dev/null || true)"
     case "$DROW8096" in
-        *'8096/tcp'*'(ALLOW|LIMIT)'*'192\.168\.1\.0/24'*) D_OK=1 ;;
+        *'8096/tcp'*'(ALLOW|LIMIT)'*'${LAN_SUBNET_RE}'*) D_OK=1 ;;
         *) D_OK=0 ;;
     esac
     case "$DRAWANY" in
@@ -1173,7 +1253,7 @@ grep -Fq 's/^Session\\Port=6881$/Session\\Port=37686/' "$APPLY" \
 grep -Fq 'After=network-online.target libvirtd.service' "$APPLY" \
     && grep -Fq 'RestrictAddressFamilies=AF_INET AF_UNIX' "$APPLY" \
     && grep -Fq 'IPAddressDeny=any' "$APPLY" \
-    && grep -Fq 'IPAddressAllow=127.0.0.0/8 192.168.1.0/24 VM_IP' "$APPLY" \
+    && grep -Fq 'IPAddressAllow=127.0.0.0/8 ${LAN_SUBNET} ${VM_IP}' "$APPLY" \
     && pass "caddy drop-in: boot ordering + AF_INET/AF_UNIX + IPAddressDeny/Allow sandbox" \
     || { fail "caddy systemd drop-in hardening missing"; CHK_OK=0; }
 grep -Fq 'CADDY_ROOT_CA=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt' "$APPLY" \
@@ -1186,7 +1266,7 @@ grep -Fq 'for P in 8080 9696 7878 8686 8989 6767 5055; do' "$APPLY" \
     && grep -Fq 'for P in 8080 9696 7878 8686 8989 6767 5055; do' "$DIAG" \
     && pass "negative LAN probes cover all 7 isolated ports in apply + diag" \
     || { fail "negative probe port list not raised to 7"; CHK_OK=0; }
-grep -Fq 'ufw allow in on eno1 from 192.168.1.0/24 to any port 8443 proto tcp' "$APPLY" \
+grep -Fq 'ufw allow in on eno1 from ${LAN_SUBNET} to any port 8443 proto tcp' "$APPLY" \
     && grep -Fq '8443/tcp' "$DIAG" \
     && pass "8443/tcp LAN-subnet ufw row installed + asserted" \
     || { fail "8443 ufw row missing"; CHK_OK=0; }
@@ -1322,12 +1402,12 @@ section "G20 — 2026-11-18 fix 58 (Jellyfin 12.4 pin + stepped DB migration)"
 # so the pin, the backup and the stepped migration must all be present.
 CHK_OK=1
 
-# 1. compose pins 12.4 exactly once and no 10.10.6 pin survives anywhere
-if [ "$(grep -c 'image: jellyfin/jellyfin:12.4' "$CFG")" = "1" ] \
+# 1. compose pins 12.4 by digest exactly once and no 10.10.6 pin survives anywhere
+if [ "$(grep -c 'image: jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771' "$CFG")" = "1" ] \
    && grep -Fq 'jellyfin 12.4 (official)' "$CFG"; then
-    pass "compose pins jellyfin/jellyfin:12.4 (header agrees)"
+    pass "compose pins jellyfin/jellyfin:12.4 by digest (header agrees)"
 else
-    fail "compose does not pin jellyfin/jellyfin:12.4 exactly once (fix 58)"
+    fail "compose does not pin jellyfin/jellyfin:12.4 (digest form) exactly once (fix 58)"
     CHK_OK=0
 fi
 if grep -Fq 'jellyfin/jellyfin:10.10.6' "$CFG" "$APPLY" "$DIAG"; then
@@ -1339,8 +1419,8 @@ fi
 
 # 2. the guardrail's own pin must equal the compose pin (G0 would otherwise
 #    "pass" against a stale constant and never look at the real image line)
-grep -Fq 'PIN_JF="jellyfin/jellyfin:12.4"' "$SELF" \
-    && pass "guardrail PIN_JF is 12.4 (pin check is not vacuous)" \
+grep -Fq 'PIN_JF="jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"' "$SELF" \
+    && pass "guardrail PIN_JF is the 12.4 digest (pin check is not vacuous)" \
     || { fail "guardrail PIN_JF is stale — G0 cannot catch a wrong jellyfin image"; CHK_OK=0; }
 
 # 3. the migration is stepped, backed up, and fail-closed on space
@@ -1371,7 +1451,7 @@ fi
 
 # 4. ORDERING: the migration must run BEFORE compose starts 12.4, otherwise the
 #    DB migrates under a container that is already serving requests.
-JF_MIG_LINE="$(grep -n 'sudo bash /home/USERNAME/p5_jf_upgrade.sh' "$APPLY" | head -n1 | cut -d: -f1)"
+JF_MIG_LINE="$(grep -n 'sudo bash /home/${SITE_USER}/p5_jf_upgrade.sh' "$APPLY" | head -n1 | cut -d: -f1)"
 JF_UP_LINE="$(grep -n 'docker compose \$COMPOSE_UP' "$APPLY" | head -n1 | cut -d: -f1)"
 if [ -n "$JF_MIG_LINE" ] && [ -n "$JF_UP_LINE" ] && [ "$JF_MIG_LINE" -lt "$JF_UP_LINE" ]; then
     pass "jellyfin migration runs before the compose deploy (line $JF_MIG_LINE < $JF_UP_LINE)"
@@ -1471,6 +1551,24 @@ else
     fail "verify still demands 0 subtitles — every kept Spanish track fails the gate"
     CHK_OK=0
 fi
+# P8-A2 (2026-12-04): the plan stream is PARSED, never eval'd. $P is built
+# from file metadata (mkv tags), so `eval "$P"` was one hostile tag away from
+# arbitrary code execution inside the VM. The parser must be a whitelist.
+if grep -Eq 'eval[[:space:]]+"?\$P"?' "$APPLY"; then
+    fail "the normalizer still evals the plan output (\$P is file-derived — RCE)"
+    CHK_OK=0
+elif grep -Fq "while IFS='=' read -r k v" "$APPLY" \
+   && grep -Fq 'printf -v "$k" ' "$APPLY" \
+   && grep -Fq 'done <<<"$P"' "$APPLY" \
+   && grep -Fq '[[ "$v" =~ ^[A-Za-z0-9_.-]*$ ]]' "$APPLY" \
+   && grep -Fq '[[ "$v" =~ ^[0-9,]*$ ]]' "$APPLY" \
+   && grep -Fq '[[ "$v" =~ ^[0-9]+$ ]]' "$APPLY" \
+   && grep -Fq '[ "${PLAN_OK:-}" = "1" ]' "$APPLY"; then
+    pass "plan output is parsed by a strict PLAN_* whitelist (no eval on \$P)"
+else
+    fail "strict plan parser missing or incomplete (the eval replacement regressed)"
+    CHK_OK=0
+fi
 COMPAT_LINE="$(grep -oE 'COMPAT=\([^)]*\)' "$APPLY" | head -n1)"
 if [ "$COMPAT_LINE" = 'COMPAT=("ac3","eac3","aac","mp3","opus","flac")' ] \
    && grep -Fq 'codec the TV can decode ALWAYS beats' "$APPLY"; then
@@ -1503,9 +1601,11 @@ else
     CHK_OK=0
 fi
 
-# 3. ffmpeg comes from the ALREADY-PINNED image (no 10th image, no new service)
-if grep -Fq "RE_IMG=\"$PIN_JF\"" "$APPLY"; then
-    pass "normalizer reuses the pinned $PIN_JF image (no new image pin)"
+# 3. ffmpeg comes from the ALREADY-PINNED image (no 10th image, no new service).
+#    RE_IMG keeps the mutable tag form on purpose: it is only used to `docker
+#    run` ffmpeg against the ALREADY-PULLED 12.4 image, never to pull.
+if grep -Fq 'RE_IMG="jellyfin/jellyfin:12.4"' "$APPLY"; then
+    pass "normalizer reuses the pinned jellyfin/jellyfin:12.4 image (no new image pin)"
 else
     fail "normalizer image is not the pinned jellyfin tag (drifts on every bump)"
     CHK_OK=0
@@ -1573,15 +1673,15 @@ section "G22 — 2026-11-18 fix 60 (Bazarr >=1.5.4: OpenSubtitles.com returns 42
 # confirmed the minimum is Bazarr 1.5.4. A pinned 1.5.1 means the only good
 # es-LA provider is throttled forever and the UI looks configured but silent.
 CHK_OK=1
-if [ "$(grep -c 'image: lscr.io/linuxserver/bazarr:1.5.6' "$CFG")" = "1" ] \
+if [ "$(grep -c 'image: lscr.io/linuxserver/bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a' "$CFG")" = "1" ] \
    && grep -Fq 'bazarr 1.5.6' "$CFG"; then
-    pass "compose pins bazarr 1.5.6 (>=1.5.4 required by OpenSubtitles.com)"
+    pass "compose pins bazarr 1.5.6 by digest (>=1.5.4 required by OpenSubtitles.com)"
 else
-    fail "compose does not pin bazarr 1.5.6 (OSC will answer 426)"
+    fail "compose does not pin bazarr 1.5.6 (digest form) (OSC will answer 426)"
     CHK_OK=0
 fi
-grep -Fq 'PIN_BAZ="lscr.io/linuxserver/bazarr:1.5.6"' "$SELF" \
-    && pass "guardrail PIN_BAZ matches the compose pin" \
+grep -Fq 'PIN_BAZ="lscr.io/linuxserver/bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a"' "$SELF" \
+    && pass "guardrail PIN_BAZ matches the compose digest pin" \
     || { fail "guardrail PIN_BAZ is stale — G0 cannot catch a bad bazarr pin"; CHK_OK=0; }
 if grep -Fq "bazarr runs the pinned 1.5.6 image" "$APPLY" \
    && grep -Fq '*bazarr:1.5.6) pass "bazarr image' "$DIAG" \
@@ -2703,7 +2803,7 @@ MR_BLOCK="$(sed -n '/^# ---- fix 93/,/VM_SETUP_MEDIA_RESEARCH/p' "$APPLY")"
 MR_CODE="$(printf '%s\n' "$MR_BLOCK" | grep -v '^[[:space:]]*#')"
 MR_TIMER="$(sed -n "/^cat >\/etc\/systemd\/system\/media-research.timer <<'MEDRESTIMEREOF'\$/,/^MEDRESTIMEREOF\$/p" "$APPLY")"
 MR_UNIT="$(sed -n "/^cat >\/etc\/systemd\/system\/media-research.service <<'MEDRESUNITEOF'\$/,/^MEDRESUNITEOF\$/p" "$APPLY")"
-MR_ENV="$(sed -n "/^cat >\/etc\/media-research.env <<'MEDRESEOF'\$/,/^MEDRESEOF\$/p" "$APPLY")"
+MR_ENV="$(sed -n "/^cat >\/etc\/media-research.env <<MEDRESEOF\$/,/^MEDRESEOF\$/p" "$APPLY")"
 MR_ENV_BODY="$(printf '%s\n' "$MR_ENV" | sed '1d;$d')"
 # 1. schedule: exact unit lines inside the timer heredoc (not comments)
 grep -Fxq 'OnCalendar=*-*-* 04:00:00' <<<"$MR_TIMER" \
@@ -2750,7 +2850,7 @@ grep -Fq 'RADARR_CFG = "/data/config/radarr/config.xml"' <<<"$MR_CODE" \
     && grep -Fq 'find(".//ApiKey")' <<<"$MR_CODE" \
     && pass "Radarr API key is read at run time from /data/config/radarr/config.xml" \
     || { fail "Radarr API key source is not /data/config/radarr/config.xml at run time"; CHK_OK=0; }
-MR_ENV_WANT="$(printf '%s\n%s' 'RADARR_URL=http://VM_IP:7878' 'MEDIA_RESEARCH_STATE=/var/lib/media-research/state.json')"
+MR_ENV_WANT="$(printf '%s\n%s' 'RADARR_URL=http://${VM_IP}:7878' 'MEDIA_RESEARCH_STATE=/var/lib/media-research/state.json')"
 if [ -n "$MR_ENV" ] && [ "$MR_ENV_BODY" = "$MR_ENV_WANT" ] \
    && ! grep -Eqi 'api|key|token|secret' <<<"$MR_ENV_BODY"; then
     pass "/etc/media-research.env holds exactly RADARR_URL + the state path (no API key)"
@@ -2907,6 +3007,112 @@ else
     CHK_OK=0
 fi
 [ "$CHK_OK" -eq 1 ] && pass "G41 complete: media-rename install, shared lock, no-space refusal, Radarr sync, rollback and diag pinned"
+
+# ======================================================================
+section "G42 — 2026-12-04 fix H2 (diag OUTDIR: private, 0700, self-cleaning)"
+# phase5_diag.sh used to write its probe JSON (p5_*.json, which embeds
+# service payloads) into the FIXED shared /tmp/opencode directory —
+# root-owned 0644 files inside a 0775 dir any local user could read. The
+# OUTDIR must be a private mktemp -d dir created under a umask 077 shell and
+# removed on exit; the fixed shared path and the bare mkdir -p must be gone.
+CHK_OK=1
+if [ ! -f "$DIAG" ]; then
+    fail "G42 phase5_diag.sh not readable — cannot verify fix H2"
+    CHK_OK=0
+else
+    if grep -qF 'OUTDIR=/tmp/opencode' "$DIAG"; then
+        fail "diag still pins OUTDIR to the shared /tmp/opencode dir (fix H2)"
+        CHK_OK=0
+    else
+        pass "diag no longer pins the shared /tmp/opencode OUTDIR (fix H2)"
+    fi
+    if grep -qF 'mkdir -p "$OUTDIR"' "$DIAG"; then
+        fail "diag still mkdir -p's a fixed OUTDIR (fix H2)"
+        CHK_OK=0
+    else
+        pass "no fixed-dir mkdir for OUTDIR (fix H2)"
+    fi
+    # umask must take effect BEFORE the OUTDIR exists, or the probe JSON is
+    # created with the inherited (world-readable) mask. Compared by line
+    # number so a late umask (as in phase7's old S11 block) cannot pass.
+    H2_UMASK_LN="$(grep -nE '^umask 077$' "$DIAG" | head -n1 | cut -d: -f1)"
+    H2_MKTEMP_LN="$(grep -nF 'mktemp -d /run/systembuild-diag.XXXXXX' "$DIAG" | head -n1 | cut -d: -f1)"
+    H2_FB_LN="$(grep -nF 'mktemp -d /tmp/systembuild-diag.XXXXXX' "$DIAG" | head -n1 | cut -d: -f1)"
+    if [ -n "$H2_UMASK_LN" ] && [ -n "$H2_MKTEMP_LN" ] && [ "$H2_UMASK_LN" -lt "$H2_MKTEMP_LN" ]; then
+        pass "diag sets umask 077 before creating the private OUTDIR (files stay 600)"
+    else
+        fail "diag umask 077 does not precede the mktemp -d OUTDIR (fix H2)"
+        CHK_OK=0
+    fi
+    if [ -n "$H2_MKTEMP_LN" ] && [ -n "$H2_FB_LN" ] && [ "$H2_MKTEMP_LN" -lt "$H2_FB_LN" ]; then
+        pass "diag OUTDIR is mktemp -d /run/systembuild-diag.XXXXXX with a /tmp fallback (0700 both)"
+    else
+        fail "diag private-OUTDIR mktemp templates missing or out of order (fix H2)"
+        CHK_OK=0
+    fi
+    # cleanup: the EXIT trap removes the dir; INT/TERM chain into exit so the
+    # EXIT trap fires exactly once.
+    if grep -Fq "trap 'rm -rf \"\$OUTDIR\"' EXIT" "$DIAG" \
+        && grep -Fq "trap 'exit 130' INT" "$DIAG" \
+        && grep -Fq "trap 'exit 143' TERM" "$DIAG"; then
+        pass "diag removes the private OUTDIR on EXIT (INT/TERM chain into it)"
+    else
+        fail "diag has no rm -rf \$OUTDIR exit trap (probe payloads linger after the run)"
+        CHK_OK=0
+    fi
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G42 complete: fix H2 present"
+
+section "G43 — 2026-12-04 fix M3 (credentials never in curl argv)"
+# audit M3: /proc/*/cmdline is world-readable, so `ps` showed the qBt WebUI
+# password (qbt_admin.sh qb_login --data-urlencode "password=$pass") and the
+# Radarr API key (-H "X-Api-Key: $KEY") to every local user. qb_login now
+# urlencodes the password from the environment into a curl `-K -` config on a
+# pipe, and the Radarr probes go through the rd_curl helper (same stdin
+# pattern). phase5_diag.sh has always been keyless — the negative patterns
+# guard regressions only. Static and offline: pattern greps, no secret value.
+CHK_OK=1
+if [ ! -f "$QBT" ]; then
+    fail "G43 qbt_admin.sh not readable — cannot verify fix M3"
+    CHK_OK=0
+else
+    if grep -qE -- '--data(-urlencode)? .?password=.*\$' "$QBT"; then
+        fail "qbt_admin.sh still passes a password as a curl --data argument (fix M3)"
+        CHK_OK=0
+    else
+        pass "qb_login no longer puts the password in curl argv (fix M3)"
+    fi
+    if grep -qE -- '-H .?X-Api-Key: *\$' "$QBT"; then
+        fail "qbt_admin.sh still passes the Radarr key as a curl -H argument (fix M3)"
+        CHK_OK=0
+    else
+        pass "no -H \"X-Api-Key: \$...\" argument left in qbt_admin.sh (fix M3)"
+    fi
+    # positive: the safe replacements must exist, or the negatives above
+    # pass vacuously on a deleted probe
+    if grep -Fq 'rd_curl() {' "$QBT" && grep -Fq 'curl -sS -m 20 -K - "$@"' "$QBT"; then
+        pass "Radarr probes route the key through the rd_curl stdin config (-K -)"
+    else
+        fail "qbt_admin.sh lost the rd_curl helper / its curl -K - pipe (fix M3)"
+        CHK_OK=0
+    fi
+    if grep -Fq 'urllib.parse.quote_plus(os.environ["QBT_PW"])' "$QBT" \
+       && grep -Fq -- '| qb /api/v2/auth/login -K -' "$QBT"; then
+        pass "qb_login urlencodes the password from the environment into a -K - pipe"
+    else
+        fail "qb_login no longer uses the env + -K - login pipe (fix M3)"
+        CHK_OK=0
+    fi
+fi
+if [ -f "$DIAG" ]; then
+    if grep -qE -- '-H .?(X-Api-Key|X-API-KEY|Authorization: Bearer):? *\$' "$DIAG" 2>/dev/null; then
+        fail "phase5_diag.sh passes a secret as a curl -H argument (regression, fix M3)"
+        CHK_OK=0
+    else
+        pass "phase5_diag.sh still has no secret-bearing curl -H argument (fix M3)"
+    fi
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G43 complete: fix M3 present"
 
 # ======================================================================
 echo

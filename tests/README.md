@@ -21,7 +21,7 @@ python3 tests/test_prowlarr_admin.py # prowlarr_admin.sh — plan/apply/read-bac
 | Test | What it proves |
 | --- | --- |
 | `test_bz.py` | Bazarr 1.5.6's profiles API is read-only; the write goes through `POST /api/system/settings` as a form field carrying the **complete** profile list (a profile missing from it is deleted). `cutoff` is an item id. A second profile must survive. |
-| `test_jf.py` | The Jellyfin helper probes `VM_IP:8096` then loopback, exits 2/5/7 without tracebacks, and observes `Running -> Idle` on a scan. |
+| `test_jf.py` | The Jellyfin helper probes the VM bind (from the `JF_PROBE_BASES` environment value, M2 batch B2) then loopback, exits 2/5/7 without tracebacks, and observes `Running -> Idle` on a scan. |
 | `test_rd.py` | Radarr's qBittorrent category field is `movieCategory`: an unknown `category` name is accepted (202) and silently dropped, so the read-back is what must decide success. |
 | `test_qbt.py` | A category `savePath` is **not** used for a *arr add unless `use_category_paths_in_manual_mode` is on (qBt default off, and Radarr sends no `savepath`/`autoTMM`). Covers the check/verify branches, an empty category path, and the idempotent already-on case (fix 69). |
 | `test_qbt_pw.py` | `--set-password` must be one atomic repair. Fake qBittorrent (session cookie, ban switch, a setPreferences that can be rejected **or silently ignored**) and fake Radarr (save-time client test, `testall` that checks the stored password). Proves the new value with a **fresh** login, that nothing changes when the current password is wrong, and every exit code 4/5/6/7/8/9/10 (fix 71). Also covers `--import-downloads` → `DownloadedMoviesScan`. |

@@ -11,7 +11,7 @@ Two false alarms motivated this suite, both observed live on 2026-11-21:
 
 2. The host journal scan counted boot-time bind failures that a later `Started`
    had superseded (the 2026-11-19 boot reached network-online.target ~20 s
-   before DHCP assigned HOST_LAN_IP, so the discovery relay and Caddy failed
+   before DHCP assigned the LAN IP (from site.env), so the discovery relay and Caddy failed
    to bind and were restarted). A unit that is still broken has no later start,
    so it must stay visible.
 
@@ -24,6 +24,13 @@ import subprocess
 import sys
 
 DIAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "phase5_diag.sh")
+
+# Site values (M2 batch B2): the journal fixtures below simulate log lines
+# that on a real host carry the site hostname and LAN IP. Both come from the
+# environment with neutral defaults — no real value lives here, and
+# /etc/systembuild/site.env is never read.
+HOST = os.environ.get("HOST_NAME", "media-host")
+LAN_IP = os.environ.get("LAN_IP", "127.0.0.1")
 
 fails = 0
 
@@ -135,21 +142,21 @@ check("no invented path", unresolved == [], repr(unresolved))
 
 print("== journal: the 2026-11-19 late-DHCP boot race, then a later start ==")
 boot = "\n".join([
-    "Nov 19 02:14:00 HOSTNAME systemd[1]: Started jellyfin-discovery.service - Jellyfin LAN discovery relay",
-    "Nov 19 02:14:00 HOSTNAME socat[1651]: E bind(5): Cannot assign requested address",
-    "Nov 19 02:14:00 HOSTNAME systemd[1]: jellyfin-discovery.service: Main process exited, code=exited, status=1/FAILURE",
-    "Nov 19 02:14:00 HOSTNAME systemd[1]: jellyfin-discovery.service: Failed with result 'exit-code'.",
-    "Nov 19 02:14:05 HOSTNAME systemd[1]: jellyfin-discovery.service: Scheduled restart job, restart counter is at 1.",
-    "Nov 19 02:14:26 HOSTNAME systemd[1]: Started jellyfin-discovery.service - Jellyfin LAN discovery relay",
+    "Nov 19 02:14:00 " + HOST + " systemd[1]: Started jellyfin-discovery.service - Jellyfin LAN discovery relay",
+    "Nov 19 02:14:00 " + HOST + " socat[1651]: E bind(5): Cannot assign requested address",
+    "Nov 19 02:14:00 " + HOST + " systemd[1]: jellyfin-discovery.service: Main process exited, code=exited, status=1/FAILURE",
+    "Nov 19 02:14:00 " + HOST + " systemd[1]: jellyfin-discovery.service: Failed with result 'exit-code'.",
+    "Nov 19 02:14:05 " + HOST + " systemd[1]: jellyfin-discovery.service: Scheduled restart job, restart counter is at 1.",
+    "Nov 19 02:14:26 " + HOST + " systemd[1]: Started jellyfin-discovery.service - Jellyfin LAN discovery relay",
 ]) + "\n"
 check("superseded boot failures are not current", awk(JRNL_AWK, boot) == "", repr(awk(JRNL_AWK, boot)))
 
 print("== journal: a unit that is STILL failing has no later start ==")
 broken = "\n".join([
-    "Nov 19 02:14:00 HOSTNAME systemd[1]: Started jellyfin-discovery.service - Jellyfin LAN discovery relay",
-    "Nov 19 02:14:00 HOSTNAME socat[1651]: E bind(5): Cannot assign requested address",
-    "Nov 19 02:14:00 HOSTNAME systemd[1]: jellyfin-discovery.service: Main process exited, code=exited, status=1/FAILURE",
-    "Nov 19 02:14:00 HOSTNAME systemd[1]: jellyfin-discovery.service: Failed with result 'exit-code'.",
+    "Nov 19 02:14:00 " + HOST + " systemd[1]: Started jellyfin-discovery.service - Jellyfin LAN discovery relay",
+    "Nov 19 02:14:00 " + HOST + " socat[1651]: E bind(5): Cannot assign requested address",
+    "Nov 19 02:14:00 " + HOST + " systemd[1]: jellyfin-discovery.service: Main process exited, code=exited, status=1/FAILURE",
+    "Nov 19 02:14:00 " + HOST + " systemd[1]: jellyfin-discovery.service: Failed with result 'exit-code'.",
 ]) + "\n"
 out = awk(JRNL_AWK, broken)
 check("the live bind failure survives", "Cannot assign requested address" in out, repr(out))
@@ -157,32 +164,32 @@ check("and its Failed line survives", "Failed with result" in out, repr(out))
 
 print("== journal: a deliberate stop (apply restart) is not a failure ==")
 stop = "\n".join([
-    "Nov 21 10:44:01 HOSTNAME systemd[1]: Started jellyfin-discovery.service - relay",
-    "Nov 21 10:44:01 HOSTNAME socat[183370]: W exiting on signal 15",
-    "Nov 21 10:44:01 HOSTNAME systemd[1]: Stopping jellyfin-discovery.service - relay...",
-    "Nov 21 10:44:01 HOSTNAME systemd[1]: jellyfin-discovery.service: Main process exited, code=exited, status=143/n/a",
-    "Nov 21 10:44:01 HOSTNAME systemd[1]: jellyfin-discovery.service: Failed with result 'exit-code'.",
-    "Nov 21 10:44:01 HOSTNAME systemd[1]: Stopped jellyfin-discovery.service - relay.",
+    "Nov 21 10:44:01 " + HOST + " systemd[1]: Started jellyfin-discovery.service - relay",
+    "Nov 21 10:44:01 " + HOST + " socat[183370]: W exiting on signal 15",
+    "Nov 21 10:44:01 " + HOST + " systemd[1]: Stopping jellyfin-discovery.service - relay...",
+    "Nov 21 10:44:01 " + HOST + " systemd[1]: jellyfin-discovery.service: Main process exited, code=exited, status=143/n/a",
+    "Nov 21 10:44:01 " + HOST + " systemd[1]: jellyfin-discovery.service: Failed with result 'exit-code'.",
+    "Nov 21 10:44:01 " + HOST + " systemd[1]: Stopped jellyfin-discovery.service - relay.",
 ]) + "\n"
 check("SIGTERM is filtered", awk(JRNL_AWK, stop) == "", repr(awk(JRNL_AWK, stop)))
 
 print("== journal: socket units reset on Listening on, not Started ==")
 sock_old = "\n".join([
-    "Nov 19 02:13:51 HOSTNAME systemd[1]: Listening on jellyfin-lan-proxy.socket - listener",
-    "Nov 19 02:13:51 HOSTNAME systemd[1]: jellyfin-lan-proxy.socket: Failed to listen on sockets: Address already in use",
+    "Nov 19 02:13:51 " + HOST + " systemd[1]: Listening on jellyfin-lan-proxy.socket - listener",
+    "Nov 19 02:13:51 " + HOST + " systemd[1]: jellyfin-lan-proxy.socket: Failed to listen on sockets: Address already in use",
 ]) + "\n"
 check("an error after the last Listening on stays visible",
       "Address already in use" in awk(JRNL_AWK, sock_old), repr(awk(JRNL_AWK, sock_old)))
 sock_new = "\n".join([
-    "Nov 19 02:13:51 HOSTNAME systemd[1]: Failed to listen on jellyfin-lan-proxy.socket: Address already in use",
-    "Nov 19 02:14:26 HOSTNAME systemd[1]: Listening on jellyfin-lan-proxy.socket - listener",
+    "Nov 19 02:13:51 " + HOST + " systemd[1]: Failed to listen on jellyfin-lan-proxy.socket: Address already in use",
+    "Nov 19 02:14:26 " + HOST + " systemd[1]: Listening on jellyfin-lan-proxy.socket - listener",
 ]) + "\n"
 check("but a later Listening on supersedes it", awk(JRNL_AWK, sock_new) == "",
       repr(awk(JRNL_AWK, sock_new)))
 
 print("== caddy: only the documented local-CA line is ignored ==")
 ca = '{"level":"error","logger":"pki.ca.local","msg":"failed to install root certificate","error":"failed to execute sudo: exit status 1"}'
-bind = '{"level":"error","msg":"loading initial config: listen tcp HOST_LAN_IP:8443: bind: cannot assign requested address"}'
+bind = '{"level":"error","msg":"loading initial config: listen tcp ' + LAN_IP + ':8443: bind: cannot assign requested address"}'
 check("the fixed string matches the documented line", CADDY_BENIGN in ca, CADDY_BENIGN)
 kept = [ln for ln in (ca, bind) if CADDY_BENIGN not in ln]
 check("it keeps the documented line out", ca not in kept, repr(kept))

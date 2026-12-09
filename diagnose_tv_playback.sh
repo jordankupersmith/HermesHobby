@@ -3,7 +3,7 @@
 # Captures exact HTTP request methods/paths and HTTP response status codes on :8096
 # for 25 seconds while you press Play on the TV (tokens redacted).
 #
-# Run as root on HOSTNAME:   bash diagnose_tv_playback.sh
+# Run as root on ${HOST_NAME} (from site.env):   bash diagnose_tv_playback.sh
 
 set -uo pipefail
 

@@ -1454,6 +1454,13 @@ then a prompt) and **self-heals** the file if a stale copy is ever rejected.
 Re-running is idempotent. `QB_NEW_PASS=...` supplies your own (minimum 12
 characters), `--no-restart` skips step 4.
 
+The credential is never printed and never passed as a curl argument (audit
+M3, 2026-12-04): every login — `qb_login` included — urlencodes it from the
+environment and feeds curl a config on a pipe (`curl -K -`), so `/proc/*/cmdline`
+(what `ps` shows every local user) never contains it. The same holds for the
+Radarr API key in this script's queue probes (the `rd_curl` helper) and for
+every secret-bearing probe in `phase7_diag.sh` (the `scurl` helper).
+
 **Why this replaces the temporary password (fix 71).** With no password
 configured, qBittorrent prints a **session-scoped** temporary password on every
 start, so any container recreate — including every `phase5_apply.sh` run —
@@ -2603,3 +2610,171 @@ password from `QB_PASS`/the container log, the Jellyfin token from
 The qBt WebUI is VM-only; reach it with
 `ssh -L 8080:VM_IP:8080 USERNAME@HOST_LAN_IP` from a machine with a
 browser. Do not add a LAN publish rule for `:8080`.
+
+### 10k. Diagnostic output directory (P8-A3 / fix H2, 2026-12-04)
+
+`phase5_diag.sh` and `phase7_diag.sh` write their probe JSON to a private
+`mktemp -d` directory under `/run` (fallback `/tmp/systembuild-diag.*`), with
+`umask 077` and cleanup on exit. They no longer write to the shared
+`/tmp/opencode`. Those older `p5_*.json` / `p7_*.json` files hold live
+credentials (Bazarr, Radarr, OpenSubtitles, qBt). Delete them, and rotate the
+credentials if they were ever readable by another user. Never copy or print
+them.
+
+## Step 11 — Phase 8: encrypted weekly backup (`phase8_backup.sh`, P8-C1)
+
+Weekly GPG-encrypted backup of **config and secrets — never media** (owner
+decision 2026-12-04): 4-week retention on HOSTNAME, an offsite copy to the Mac,
+and **hourly retry until success**. Script of record:
+`phase8_backup.sh` (canonical copy `/usr/local/sbin/phase8/phase8_backup.sh`),
+wired by `phase8_step1_install.sh` to `systembuild-backup.service` /
+`systembuild-backup.timer`. Restore procedure: `OPERATIONS.md` §9.
+
+### 11a. Install (owner-run, needs root)
+
+```bash
+cd /home/USERNAME/Documents/SystemBuild
+sudo bash phase8_step1_install.sh
+# installs: /usr/local/sbin/phase8/phase8_backup.sh (0755 root:root)
+#           /etc/systemd/system/systembuild-backup.{service,timer} (0644)
+#           /etc/systembuild/           (0700 root:root)
+#           /var/backups/systembuild/   (0700 root:root)
+# enables systembuild-backup.timer (does NOT start a backup run)
+```
+
+The installer refuses to overwrite an existing passphrase file, and creates one
+only from an owner-supplied source file (`sudo PASSPHRASE_SOURCE=/path/to/file
+bash phase8_step1_install.sh`). It never generates, reads or echoes a
+passphrase value.
+
+### 11b. Passphrase placement (owner decision 2026-12-04: file on HOSTNAME + LastPass copy)
+
+The GPG passphrase lives in `/etc/systembuild/backup.passphrase`
+(root:root 0600). Place it only from a file the owner controls:
+
+```bash
+sudo install -m 0600 -o root -g root /path/to/owner-passphrase-file \
+     /etc/systembuild/backup.passphrase
+```
+
+Then store **the same value** in LastPass. If the file is lost, every archive
+is unreadable — the LastPass copy is the only recovery path. The script never
+echoes the value and never puts it on argv (only the file path reaches gpg via
+`--passphrase-file`).
+
+### 11c. Mac offsite prerequisites (owner-run, once)
+
+- **Remote Login** enabled on the Mac: System Settings → General → Sharing →
+  Remote Login (ssh).
+- A key from HOSTNAME authorized on the Mac: `ssh-copy-id USERNAME@MAC_HOST`
+  (or paste HOSTNAME's public key into `~/.ssh/authorized_keys` there). The
+  copy uses `ssh -o BatchMode=yes`, so it must work with no passphrase prompt.
+- Defaults: `BACKUP_MAC=USERNAME@MAC_HOST`,
+  `BACKUP_MAC_DIR=/Users/USERNAME/Documents` (both env-overridable).
+- A Mac failure is **a backup failure** (non-zero exit), so the systemd unit
+  retries hourly until the Mac is reachable again. Archives accumulate on the
+  Mac until the owner prunes them.
+
+### 11d. Running it
+
+```bash
+sudo bash phase8_backup.sh --plan                    # read-only preview (works unprivileged, offline)
+sudo bash phase8_backup.sh --apply                   # one real archive (alias: --run)
+sudo bash phase8_backup.sh --verify /var/backups/systembuild/<archive>.gpg
+sudo bash phase8_backup.sh --restore-check /var/backups/systembuild/<archive>.gpg
+```
+
+- `--plan` prints sources, sizes (best-effort), destination, tools, offsite
+  target and schedule; it writes nothing and reads no secrets.
+- `--apply` order of operations: pull `/data/config` from media-vm over SSH
+  (cache/transcodes/logs excluded) → safe SQLite copies → host trees → repo
+  git bundle → manifest (paths + sha256 + counts, no secret values) →
+  `tar.gz` → `gpg --symmetric --cipher-algo AES256` → `.sha256` → **verify the
+  new archive** → prune retention (only after verify) → scp to the Mac.
+- `--verify` checks mode 0600, the `.sha256`, and the required archive members.
+- `--restore-check` extracts to a private temp dir and runs
+  `PRAGMA integrity_check` on every DB copy plus `git bundle verify`. It never
+  touches live services. Record the drill date/result in `OPERATIONS.md` §9.4.
+
+### 11e. What is in the archive
+
+`<UTC-date>-systembuild.tar.gz.gpg` (+ `.sha256`) in `/var/backups/systembuild`
+(dir 0700, archive 0600): media-VM `/data/config` (every `*.db`/`*.sqlite*`
+copied via `sqlite3 .backup` + integrity check — never a raw `cp` of a live
+DB), `/etc/media-vm/`, `/etc/litellm/`, `/etc/hermes/`,
+`/opt/media-assistant/`, `/var/lib/media-assistant/`,
+`/var/lib/media-rename/`, `/var/lib/media-research/`, `/var/backups/phase5/`,
+a git bundle of the repo (committed state only), and `manifest.txt`. **Media
+under `/data/media` is not backed up** (large, re-obtainable). Archives contain
+secrets: never copy one into the repo, a chat, or a commit.
+
+### 11f. Schedule, retention, retry
+
+- Timer: `systembuild-backup.timer` — `OnCalendar=weekly`,
+  `Persistent=true` (catches up after downtime), enabled at install.
+- Retention: archives older than 28 days (`RETENTION_DAYS`) are deleted — only
+  after the new archive has verified. The name filter (`*-systembuild.*`)
+  spares other files in the destination (e.g. the pre-rewrite bundle).
+- Retry: `systembuild-backup.service` — `Type=oneshot`,
+  `Restart=on-failure`, `RestartSec=3600`, `StartLimitIntervalSec=0`: every
+  failure (VM unreachable, integrity check, space, **Mac copy**) retries
+  hourly until success. `flock` on `/run/lock/systembuild-backup.lock`
+  prevents overlapping runs. Logs go to the journal:
+  `journalctl -u systembuild-backup.service -f`.
+
+
+## Step 12 — Phase 8 gates (`phase8_guardrail_test.sh`, `phase8_diag.sh`, P8-D3)
+
+Two gates cover the Phase 8 work. Neither changes the system.
+
+### 12a. Offline guardrail (non-privileged, any checkout)
+
+```bash
+cd /home/USERNAME/Documents/SystemBuild
+bash phase8_guardrail_test.sh                          # want VERIFY_FAILS=0
+PHASE8_ALLOW_PRE_REWRITE=1 bash phase8_guardrail_test.sh   # before the M4 rewrite only
+```
+
+Gates: G0 scripts parse · G1 Apache-2.0 `LICENSE`/`NOTICE`/README · G2 no
+stale claim that a normalised file has no embedded subtitles, and the normalizer
+policy is fix 78 (Spanish subtitle tracks kept, other languages dropped) · G3 no
+pre-Phase-8 "not started" status line · G4 `.gitignore` covers `*.db*`, `*.sqlite*`,
+`*.tar.gz`, `*.crt`, `*.p12`, `*.bak` · G5 backup script (`umask 077`, GPG
+AES256 symmetric, `flock`, retention, `mktemp`, `scp`) and the unit wiring
+(`Restart=on-failure`, `RestartSec=3600`, `StartLimitIntervalSec=0`,
+`Persistent=true`) · G6 nine `@sha256:` image pins (P8-A5) asserted by the
+phase5 guardrail · G7 no LAN/VPN identifier in the tracked tree · G8 backup
+manual + P8-C1 status · G9 `tests/test_phase8_backup.py` · G10 diag is read-only.
+
+**G7 is expected to FAIL until the M4 redaction + history rewrite.** It prints
+every offending file. `PHASE8_ALLOW_PRE_REWRITE=1` downgrades G7 to WARN and
+prints a banner; the flag must never be set for a publish, tag or CI run after
+M4. Every other gate stays a hard FAIL with the flag set.
+
+### 12b. Live read-only audit (`phase8_diag.sh`)
+
+```bash
+bash phase8_diag.sh                                    # repo + /tmp/opencode; D5/D7 SKIP without root
+sudo bash /usr/local/sbin/phase8/phase8_diag.sh        # full audit after phase8_step1_install.sh
+```
+
+| ID | Check | Severity |
+|---|---|---|
+| D1 | working tree clean | WARN (mid-change is allowed) |
+| D2 | `origin/main..HEAD` empty (everything pushed) | FAIL |
+| D3 | `origin` names `HermesHobby` (`hermes_agent` → rename) | FAIL |
+| D4 | `LICENSE` tracked | FAIL |
+| D5 | newest `*-systembuild.tar.gz.gpg`: age < RPO (7 d) + 1 d, mode 0600, `.sha256`, required members | root only |
+| D6 | no `p*.json` / `*secret*` in `/tmp/opencode` (names only) | FAIL |
+| D7 | `/usr/local/sbin/phase8/phase8_backup.sh` identical to the repo copy; units present; timer enabled | root only |
+| D8 | Mac offsite reachable (`ssh -o BatchMode=yes … true`) | SKIP when unreachable |
+
+A missing VM or Mac is never a crash. Archive decryption uses
+`--passphrase-file` only, into a private `GNUPGHOME`.
+
+### 12c. Digest pins (P8-A5)
+
+All nine images in `phase5_compose.yaml` are pinned as `image: <repo>@sha256:<digest>`
+with the human tag kept as a comment. A digest is the pin of record; the tag is
+documentation. Re-pin by resolving the new tag with `docker buildx imagetools
+inspect <image>:<tag>` and updating the line and its comment together. Gate: G6.

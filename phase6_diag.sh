@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Phase 6 live smoke — READ-ONLY, run AFTER phase6_apply.sh succeeded.
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase6_diag.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase6_diag.sh
 #
 set -u
 

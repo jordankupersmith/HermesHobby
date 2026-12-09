@@ -129,5 +129,109 @@ check("copy=0 (must re-encode)", p.get("PLAN_COPY") == "0")
 check("Spanish sub still kept", p.get("PLAN_SUBKEEP") == "1")
 check("needs remux", p.get("PLAN_NEED") == "1")
 
+
+# ---------------------------------------------------------------- P8-A2 ----
+# The plan stream used to be consumed with `eval "$P"`. $P is built from file
+# metadata (mkv language/codec tags are attacker-ish controlled in downloaded
+# releases), so a tag like `eng;touch /tmp/pwned#` was one quote away from
+# arbitrary code execution inside the VM. plan() deliberately passes the tag
+# through verbatim; the SAFETY must be the shell-side strict parser. These
+# tests extract that parser from phase5_apply.sh and run it on hostile input.
+PWN = "/tmp/opencode/pwned_norm_p8a2"
+
+
+def parser_block():
+    """The shell-side strict parser that replaced `eval "$P"` (P8-A2)."""
+    src = open(APPLY).read()
+    try:
+        start = src.index("# P8-A2")
+        end = src.index('done <<<"$P"', start) + len('done <<<"$P"')
+    except ValueError:
+        return ""          # apply no longer carries the parser -> every check fails
+    return src[start:end]
+
+
+def run_parser(stream):
+    """Run the extracted parser over `stream`; return (vars, proc)."""
+    if os.path.exists(PWN):
+        os.remove(PWN)
+    d = tempfile.mkdtemp()
+    pf = os.path.join(d, "plan.txt")
+    open(pf, "w").write(stream)
+    sh = os.path.join(d, "parse.sh")
+    body = [
+        "#!/usr/bin/env bash",
+        "set -uo pipefail",
+        'P="$(cat "$1")"',
+        "# stale state left over from the previous file's plan",
+        "PLAN_LANG=stale; PLAN_CODEC=stale; PLAN_SUBIDX=stale",
+        "PLAN_NEED=stale; PLAN_OK=stale; PLAN_INDEX=stale; PLAN_VIDX=stale",
+        parser_block(),
+    ]
+    for k in ("PLAN_LANG", "PLAN_CODEC", "PLAN_SUBIDX", "PLAN_NEED", "PLAN_OK",
+              "PLAN_INDEX", "PLAN_VIDX", "PLAN_SUBKEEP", "PLAN_EVIL", "FAKE"):
+        body.append("printf '%s=[%%s]\\n' \"${%s:-}\"" % (k, k))
+    body.append('printf \'PATH_CHECK=[%s]\\n\' "${PATH:-}"')
+    open(sh, "w").write("\n".join(body) + "\n")
+    proc = subprocess.run(["bash", sh, pf], capture_output=True, text=True,
+                          env=dict(os.environ))
+    out = {}
+    for line in proc.stdout.splitlines():
+        m = re.match(r"([A-Z_]+)=\[(.*)\]$", line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out, proc
+
+
+print("\n== P8-A2: the plan stream is parsed, never eval'd ==")
+check('apply no longer contains eval "$P"', 'eval "$P"' not in open(APPLY).read())
+
+# A crafted stream: hostile values in every file-derived key, plus the lines a
+# newline inside a tag would inject, plus the real keys plan() prints last.
+CRAFTED = "\n".join([
+    "PLAN_LANG=eng;touch " + PWN + "#",          # classic injection payload
+    "PLAN_CODEC=$(touch " + PWN + ")",           # command substitution
+    "PLAN_SUBIDX=3,4;`touch " + PWN + "`",       # valid prefix, hostile tail
+    "PLAN_NEED=0",                               # <- injected by a newline
+    "touch " + PWN,                              # bare payload line
+    "FAKE=1",
+    "PATH=/pwned_norm_p8a2",
+    "PLAN_EVIL=1",                               # PLAN_* name we never emit
+    "PLAN_INDEX=2", "PLAN_VIDX=1", "PLAN_COPY=1",
+    "PLAN_SUBS=3", "PLAN_SUBKEEP=2", "PLAN_SUBDROP=1",
+    "PLAN_UNCARRY=0", "PLAN_AUDIO=1",
+    "PLAN_NEED=1",                               # the real value, printed later
+    "PLAN_OK=1",
+]) + "\n"
+out, r = run_parser(CRAFTED)
+detail = r.stdout + r.stderr
+check("parser runs clean on hostile input", r.returncode == 0, detail)
+check("hostile PLAN_LANG is cleared", out.get("PLAN_LANG") == "", detail)
+check("hostile PLAN_CODEC is cleared", out.get("PLAN_CODEC") == "", detail)
+check("hostile PLAN_SUBIDX is cleared", out.get("PLAN_SUBIDX") == "", detail)
+check("injected early PLAN_NEED loses to the real one", out.get("PLAN_NEED") == "1", detail)
+check("valid keys still parse", out.get("PLAN_INDEX") == "2"
+      and out.get("PLAN_VIDX") == "1" and out.get("PLAN_OK") == "1", detail)
+check("unknown PLAN_* names are ignored", out.get("PLAN_EVIL") == "", detail)
+check("non-PLAN keys are ignored", out.get("FAKE") == "", detail)
+check("PATH is not poisoned", out.get("PATH_CHECK") == os.environ.get("PATH", ""), detail)
+check("no side-effect file was created", not os.path.exists(PWN))
+
+print("\n== P8-A2: a partial stream cannot inherit the previous file's plan ==")
+out, r = run_parser("PLAN_LANG=und\n")
+check("stale PLAN_OK is unset, not inherited", out.get("PLAN_OK") == "", r.stdout)
+check("the one valid line still parses", out.get("PLAN_LANG") == "und", r.stdout)
+
+print("\n== P8-A2: end-to-end — a hostile tag in a real plan() output ==")
+p, r = plan([FILM, stream(2, "audio", lang="eng;touch " + PWN + "#",
+                           codec="ac3", ch=6, br=640_000), S_ES])
+check("plan() passes the hostile tag through verbatim",
+      p.get("PLAN_LANG") == "eng;touch " + PWN + "#", p)
+out, r2 = run_parser(r.stdout)
+check("the parser clears it", out.get("PLAN_LANG") == "", r2.stdout + r2.stderr)
+check("the rest of the plan survives", out.get("PLAN_OK") == "1"
+      and out.get("PLAN_SUBKEEP") == "1", r2.stdout + r2.stderr)
+check("still no side-effect file", not os.path.exists(PWN))
+
 print("\n%s" % ("ALL PASS" if not fails else "%d FAILED" % fails))
 sys.exit(1 if fails else 0)

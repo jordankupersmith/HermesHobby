@@ -2,7 +2,8 @@
 #
 # Phase 7 — Step 1: install the canonical root-owned copies.
 #
-# Run AS ROOT on HOSTNAME (this host has no sudo — use a root console or `su -`).
+# Run AS ROOT on the site host (HOST_NAME from site.env; this host has no
+# sudo — use a root console or `su -`).
 # Idempotent: re-running converges to the same state and is safe at any time.
 #
 # Phase 7 is the End-to-End Integration Testing & Operational Runbook layer
@@ -26,7 +27,27 @@
 #
 set -euo pipefail
 
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# Operational: fails closed when /etc/systembuild/site.env is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+for _V in SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|SITE_HOME|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
 DEST_DIR="${DEST_DIR:-/usr/local/sbin/phase7}"
 
 # file:mode — mode is enforced on the destination

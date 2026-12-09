@@ -2,7 +2,8 @@
 #
 # Phase 5 — Step 1: install the canonical root-owned copies.
 #
-# Run AS ROOT on HOSTNAME (this host has no sudo — use a root console or `su -`).
+# Run AS ROOT on the site host (HOST_NAME from site.env; this host has no
+# sudo — use a root console or `su -`).
 # Idempotent: re-running converges to the same state and is safe at any time.
 #
 # What it does
@@ -22,7 +23,30 @@
 #
 set -euo pipefail
 
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
 DEST_DIR="${DEST_DIR:-/usr/local/sbin/phase5}"
 
 # file:mode — mode is enforced on the destination

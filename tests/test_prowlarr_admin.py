@@ -233,7 +233,8 @@ def invoke(mock, args, uid=0, key_file=True):
     env = dict(os.environ)
     env.update(PATH=bindir + os.pathsep + os.environ.get("PATH", ""),
                ENVF=envf, BASE=mock.base, BACKUP_DIR=backup,
-               SSH_KEY=os.path.join(root, "no-key"), SSH_TARGET="USERNAME@127.0.0.1")
+               SSH_KEY=os.path.join(root, "no-key"),
+               SSH_TARGET="%s@127.0.0.1" % os.environ.get("SITE_USER", "testuser"))
     env.pop("URLWANT", None)
     r = subprocess.run(["bash", SRC] + list(args), capture_output=True, text=True,
                        env=env, timeout=120)

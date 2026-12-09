@@ -2,7 +2,7 @@
 #
 # Phase 5 — fix 50 acceptance checks (READ-ONLY).
 #
-# Run as root or USERNAME; changes nothing. Covers:
+# Run as root or ${SITE_USER}; changes nothing. Covers:
 #   1. no host socket unit is ordered after network-online.target
 #   2. the live socket parses and carries no network-online ordering
 #   3. FreeBind=yes is live and no daemon-reload is pending
@@ -14,15 +14,35 @@
 #      failure, no manual restart, socket enabled
 #
 # Usage:
-#   bash /home/USERNAME/Documents/SystemBuild/phase5_fix50_verify.sh
+#   bash ${SITE_HOME}/Documents/SystemBuild/phase5_fix50_verify.sh
 #
 set -uo pipefail
 
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---- site config (M2 batch B) ------------------------------------------------
+# This verifier is READ-ONLY: when /etc/systembuild/site.env is absent it falls
+# back to the tracked placeholder-only site.env.example next to this script
+# (value checks then fail loudly — run it as root, or install site.env first).
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ] && [ -r "$SCRIPT_DIR/site.env.example" ]; then
+    SITE_ENV="$SCRIPT_DIR/site.env.example"
+fi
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+case "$LAN_IP" in
+    HOST_LAN_IP) echo "[note] placeholder site config in use ($SITE_ENV) — value checks below will fail" >&2 ;;
+esac
+
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
 DEST_DIR="${DEST_DIR:-/usr/local/sbin/phase5}"
 SOCKET=/etc/systemd/system/jellyfin-lan-proxy.socket
 SVC=/etc/systemd/system/jellyfin-lan-proxy.service
-LAN_IP=HOST_LAN_IP
+# LAN_IP comes from site.env (identifier redacted from this file — M2 batch B).
 
 FAILS=0
 pass() { printf '  [PASS] %s\n' "$*"; }
@@ -72,7 +92,7 @@ if grep -qE '^(After|Wants)=.*network-online' "$SOCKET" 2>/dev/null; then
 else
     pass "socket file carries no After=/Wants= network-online"
 fi
-if grep -qF 'ListenStream=HOST_LAN_IP:8096' "$SOCKET" 2>/dev/null; then
+if grep -qF "ListenStream=${LAN_IP}:8096" "$SOCKET" 2>/dev/null; then
     pass "ListenStream still pinned to $LAN_IP:8096 (never a wildcard)"
 else
     fail "ListenStream pin lost (wildcard or changed bind)"

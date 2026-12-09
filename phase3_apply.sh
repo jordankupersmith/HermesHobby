@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
 # Phase 3 — LiteLLM Proxy Setup, YAML Config & Guardrail Tests
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, IDEMPOTENT, ADDITIVE.  Run with:
 #
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase3_apply.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase3_apply.sh
 #
 # All apply + verification output is tee'd to
-# /home/USERNAME/Documents/SystemBuild/phase3.out (best-effort chowned to
-# USERNAME:USERNAME 644 at the very end so the agent can always read it).
+# ${SITE_HOME}/Documents/SystemBuild/phase3.out (best-effort chowned to
+# ${SITE_USER}:${SITE_USER} 644 at the very end so the agent can always read it).
 #
 # This script:
 #   * installs LiteLLM into a PEP 668-safe venv at /opt/litellm/venv owned by
@@ -34,12 +34,42 @@
 
 set -euo pipefail
 
-LOG=/home/USERNAME/Documents/SystemBuild/phase3.out
-SRC=/home/USERNAME/Documents/SystemBuild/phase3_config.yaml   # ABSOLUTE source path
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+LOG="${SITE_HOME}/Documents/SystemBuild/phase3.out"
+SRC="${SITE_HOME}/Documents/SystemBuild/phase3_config.yaml"   # ABSOLUTE source path
 CONF=/etc/litellm/config.yaml
 ENVF=/etc/litellm/litellm.env
 VENV=/opt/litellm/venv
 UNIT=/etc/systemd/system/litellm.service
+
+# Pinned LiteLLM version (latest stable on PyPI as of 2026-12-04; resolved via
+# https://pypi.org/pypi/litellm/json). Never install an unpinned 'litellm[proxy]'
+# — an upstream major bump could change config/schema behavior mid-deploy.
+PIN_LITELLM="litellm[proxy]==1.112.1"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: Phase 3 must be run as root (e.g. 'sudo bash $0')." >&2
@@ -102,8 +132,8 @@ else
         chown -R litellm:litellm "$VENV"
         chmod 750 "$VENV"
         echo "  [created] venv $VENV (litellm:litellm, 750 top dir)"
-        echo "  [install] pip install 'litellm[proxy]' as litellm (network required)"
-        if runuser -u litellm -- "$VENV/bin/pip" install --no-cache-dir --quiet 'litellm[proxy]'; then
+        echo "  [install] pip install '$PIN_LITELLM' as litellm (network required)"
+        if runuser -u litellm -- "$VENV/bin/pip" install --no-cache-dir --quiet "$PIN_LITELLM"; then
             chown -R litellm:litellm "$VENV"
             echo "  [done]    $(runuser -u litellm -- "$VENV/bin/litellm" --version 2>/dev/null || echo 'litellm[proxy]') installed"
             LITELLM_INSTALLED=1
@@ -429,7 +459,7 @@ if command -v ss >/dev/null 2>&1; then
         [ -n "$l" ] || continue
         ssh_seen="$ssh_seen $l"
         case "$l" in
-            HOST_LAN_IP:22|127.0.0.1:22) ;;
+            "${LAN_IP}:22"|127.0.0.1:22) ;;
             *) ssh_bad=1 ;;
         esac
     done < <(ss -tlnH 'sport = :22' 2>/dev/null | awk '{print $4}')
@@ -437,7 +467,7 @@ if command -v ss >/dev/null 2>&1; then
     if [ -z "$ssh_seen" ]; then
         fail "no :22 listeners found — ssh.socket down?"
     elif [ "$ssh_bad" -eq 0 ]; then
-        pass "SSH listeners unchanged (HOST_LAN_IP:22 + 127.0.0.1:22 only)"
+        pass "SSH listeners unchanged (${LAN_IP}:22 + 127.0.0.1:22 only)"
     else
         fail "unexpected :22 listener(s) present (wildcard/IPv6?)"
     fi
@@ -486,7 +516,7 @@ if [ -f "$ENVF" ]; then
     if [ "$env_bad" -eq 0 ]; then
         pass "all non-comment lines are clean VAR=value (no ' #', no edge whitespace, none empty)"
     else
-        note "repair with: sudo bash /home/USERNAME/Documents/SystemBuild/phase3_env_fix.sh"
+        note "repair with: sudo bash ${SITE_HOME}/Documents/SystemBuild/phase3_env_fix.sh"
     fi
 else
     note "$ENVF missing — V10 skipped (Phase 2 should have created it)"
@@ -494,9 +524,9 @@ fi
 
 # ----------------------------------------------------------------------
 # Best-effort: guarantee the conventional log path is readable by the agent
-# (USERNAME), no matter which uid/umask wrote it.
+# (${SITE_USER}), no matter which uid/umask wrote it.
 if [ -f "$LOG" ]; then
-    chown USERNAME:USERNAME "$LOG" 2>/dev/null || true
+    chown "${SITE_USER}:${SITE_USER}" "$LOG" 2>/dev/null || true
     chmod 644 "$LOG" 2>/dev/null || true
 fi
 

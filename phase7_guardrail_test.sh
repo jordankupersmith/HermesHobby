@@ -12,7 +12,7 @@
 #   G4   phase7_diag.sh carries the S1–S11 check markers
 #   G5   phase7_apply.sh carries the V1–V10 verification markers
 #   G6   phase5_compose.yaml: no top-level or named volumes; every mapping is /data bind
-#   G7   media_assistant.py: zero hardcoded VM_IP
+#   G7   media_assistant.py: zero hardcoded site IP literals (LAN/VM/VPN)
 #   G8   *.env.example files exist (>=3) and each carries >=3 KEY= lines
 #   G9   OPERATIONS.md exists with the eight required "# " sections
 #   G10  phase7_diag.sh S10 migration-audit markers present
@@ -22,10 +22,31 @@
 #   G14  fix 91: radarr_admin.sh --language mode + phase7_diag.sh "fix 91" language-policy audit
 #   G15  item 2: media_remove.sh plan gate, fingerprint before writes, no bare rm, API-only deletes;
 #        jellyfin_admin.sh --remove-item plan-by-default
+#   G16  fix H2: phase7_diag.sh OUTDIR is a private umask-077 mktemp -d dir
+#        with an EXIT-trap cleanup (never the shared /tmp/opencode)
+#   G17  fix M3: phase7_diag.sh keeps every credential out of curl's argv
+#        (secret headers ride a `curl -K -` stdin config via the scurl helper)
 #
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---- site config (M2 batch B) ------------------------------------------------
+# This guardrail is OFFLINE and NON-PRIVILEGED: when /etc/systembuild/site.env
+# is absent it falls back to the tracked placeholder-only site.env.example next
+# to this script. The G7/G11 site-literal scans are built from the sourced
+# values (real when run as root, placeholder tokens offline) — never from
+# literals embedded in this file.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ] && [ -r "$SCRIPT_DIR/site.env.example" ]; then
+    SITE_ENV="$SCRIPT_DIR/site.env.example"
+fi
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
 
 # REPO_DIR — the working tree that holds phase5_apply.sh, phase5_compose.yaml,
 # media_assistant.py, OPERATIONS.md and tests/.
@@ -40,7 +61,9 @@ if [ -n "${PHASE7_REPO_DIR:-}" ] && [ -f "$PHASE7_REPO_DIR/phase5_apply.sh" ]; t
 elif [ -f "$SCRIPT_DIR/phase5_apply.sh" ]; then
     REPO_DIR="$SCRIPT_DIR"
 else
-    REPO_DIR=/home/USERNAME/Documents/SystemBuild
+    # canonical working-tree path comes from site.env (M2 batch B: the repo
+    # path is no longer hardcoded here)
+    REPO_DIR="${SITE_HOME}/Documents/SystemBuild"
 fi
 cd "$REPO_DIR" || { echo "FATAL: cannot cd to REPO_DIR=$REPO_DIR" >&2; exit 1; }
 
@@ -185,12 +208,16 @@ else
     fail "G6 $COMPOSE volume check FAILED"
 fi
 
-# G7 no hardcoded VM address in the assistant daemon
-n=$(grep -cF 'VM_IP' media_assistant.py 2>/dev/null || true)
+# G7 no hardcoded site address in the assistant daemon. The hunted literals
+# come from site.env (M2 batch B): real values when run as root, placeholder
+# tokens offline — this file never carries the identifiers itself.
+SITE_LIT_RE="$(printf '%s|%s|%s|%s|%s' "$LAN_IP" "$VM_IP" "$VPN_EXIT_IP_1" "$VPN_EXIT_IP_2" "$VPN_TUNNEL_IP" \
+              | sed 's/[.]/\\./g')"
+n=$(grep -cE "$SITE_LIT_RE" media_assistant.py 2>/dev/null || true)
 if [ "${n:-1}" -eq 0 ]; then
-    pass "G7 media_assistant.py: 0 hardcoded VM_IP"
+    pass "G7 media_assistant.py: 0 hardcoded site IP literals (LAN/VM/VPN)"
 else
-    fail "G7 media_assistant.py: $n hardcoded VM_IP reference(s)"
+    fail "G7 media_assistant.py: $n hardcoded site IP literal reference(s)"
 fi
 
 # G8 env templates
@@ -238,15 +265,15 @@ if [ "${named:-1}" -eq 0 ] && [ "${top:-1}" -eq 0 ]; then
 else
     fail "G11 $COMPOSE: named-volume entries=$named top-level volumes=$top"
 fi
-n=$(grep -cF 'VM_IP' media_assistant.py 2>/dev/null || true)
+n=$(grep -cE "$SITE_LIT_RE" media_assistant.py 2>/dev/null || true)
 if [ "${n:-1}" -eq 0 ]; then
-    pass "G11 media_assistant.py: 0 hardcoded VM_IP"
+    pass "G11 media_assistant.py: 0 hardcoded site IP literals (LAN/VM/VPN)"
 else
-    fail "G11 media_assistant.py: $n hardcoded VM_IP reference(s)"
+    fail "G11 media_assistant.py: $n hardcoded site IP literal reference(s)"
 fi
 
 # G12 public-repo secret scan (names and content; never prints matched values)
-# NOTE: root runs this script but the repo is owned by USERNAME, so git would
+# NOTE: root runs this script but the repo is owned by ${SITE_USER}, so git would
 # abort with 'fatal: detected dubious ownership' — every git call therefore
 # carries -c safe.directory=<repo>.
 GIT_SAFE=(-c "safe.directory=$PWD")
@@ -487,6 +514,94 @@ else
         pass "G15 media_remove.sh is plan-by-default with the yes+plan / literal-yes gate, refuses a changed fingerprint before any write, has no bare rm, deletes only via APIs; jellyfin_admin.sh --remove-item is plan-by-default"
     else
         fail "G15 media removal safety:$g15_bad"
+    fi
+fi
+
+# G16 — P8-A3 (fix H2, 2026-12-04): phase7_diag.sh must never write
+# secret-bearing probe output into a shared temp dir. The old OUTDIR was the
+# fixed /tmp/opencode (a 0775 directory holding root-owned 0644 files):
+# p7_radarr_dc.json embeds the qBt WebUI password and p7_bz_settings.json
+# embeds the Bazarr API key + the OpenSubtitles password. Static and
+# offline: it greps the script and never touches a real secret value.
+G16_DIAG=phase7_diag.sh
+if [ ! -f "$G16_DIAG" ]; then
+    fail "G16 $G16_DIAG missing"
+else
+    g16_bad=""
+    if grep -qF 'OUTDIR=/tmp/opencode' "$G16_DIAG" 2>/dev/null; then
+        g16_bad="$g16_bad [shared-/tmp/opencode-OUTDIR]"
+    fi
+    if grep -qF 'mkdir -p "$OUTDIR"' "$G16_DIAG" 2>/dev/null; then
+        g16_bad="$g16_bad [fixed-dir-mkdir]"
+    fi
+    # the umask must take effect BEFORE the OUTDIR exists. phase7_diag.sh
+    # also sets a umask inside its S11 block — far too late for the probe
+    # JSON written in S5/S6 — so the FIRST ^umask 077 line is what counts,
+    # compared against the mktemp line by number.
+    g16_umask_ln=$(grep -nE '^umask 077$' "$G16_DIAG" 2>/dev/null | head -n1 | cut -d: -f1)
+    g16_mktemp_ln=$(grep -nF 'mktemp -d /run/systembuild-diag.XXXXXX' "$G16_DIAG" 2>/dev/null | head -n1 | cut -d: -f1)
+    g16_fb_ln=$(grep -nF 'mktemp -d /tmp/systembuild-diag.XXXXXX' "$G16_DIAG" 2>/dev/null | head -n1 | cut -d: -f1)
+    if [ -z "$g16_umask_ln" ] || [ -z "$g16_mktemp_ln" ] || [ "$g16_umask_ln" -ge "$g16_mktemp_ln" ]; then
+        g16_bad="$g16_bad [umask-not-before-mktemp]"
+    fi
+    if [ -z "$g16_fb_ln" ] || [ "$g16_mktemp_ln" -ge "$g16_fb_ln" ]; then
+        g16_bad="$g16_bad [no-/tmp-fallback-or-wrong-order]"
+    fi
+    # cleanup: the EXIT trap removes the dir; INT/TERM chain into exit so
+    # the EXIT trap fires exactly once.
+    grep -Fq "trap 'rm -rf \"\$OUTDIR\"' EXIT" "$G16_DIAG" 2>/dev/null \
+        || g16_bad="$g16_bad [no-exit-trap]"
+    grep -Fq "trap 'exit 130' INT" "$G16_DIAG" 2>/dev/null \
+        || g16_bad="$g16_bad [no-INT-chain]"
+    grep -Fq "trap 'exit 143' TERM" "$G16_DIAG" 2>/dev/null \
+        || g16_bad="$g16_bad [no-TERM-chain]"
+    if [ -z "$g16_bad" ]; then
+        pass "G16 phase7_diag.sh OUTDIR is a private umask-077 mktemp -d dir with an EXIT-trap cleanup (never the shared /tmp/opencode)"
+    else
+        fail "G16 diag temp-dir hygiene:$g16_bad"
+    fi
+fi
+
+# G17 — P8-A6 (fix M3, 2026-12-04): credentials must never appear in curl's
+# argv. /proc/*/cmdline is world-readable, so a `-H "X-Api-Key: $VAR"` (or
+# the Bearer / password equivalents) exposed the value to every local user
+# via ps. Every secret-bearing probe in phase7_diag.sh must go through the
+# scurl helper, which feeds the header to `curl -K -` on a pipe. Static and
+# offline: pattern greps only, no secret value is read or printed. The literal
+# diag-garbage-key bearer (a deliberate 401/403 negative probe, not a
+# secret) is intentionally not matched by these patterns.
+G17_DIAG=phase7_diag.sh
+if [ ! -f "$G17_DIAG" ]; then
+    fail "G17 $G17_DIAG missing"
+else
+    g17_bad=""
+    # negative: no secret-bearing curl -H argument may remain ($ after the
+    # colon is what makes it a live value; quote-agnostic so a single-quoted
+    # regression is caught too)
+    if grep -qE -- '-H .?X-Api-Key: *\$' "$G17_DIAG" 2>/dev/null; then
+        g17_bad="$g17_bad [X-Api-Key-in-curl-argv]"
+    fi
+    if grep -qE -- '-H .?X-API-KEY: *\$' "$G17_DIAG" 2>/dev/null; then
+        g17_bad="$g17_bad [X-API-KEY-in-curl-argv]"
+    fi
+    if grep -qE -- '-H .?Authorization: Bearer *\$' "$G17_DIAG" 2>/dev/null; then
+        g17_bad="$g17_bad [Bearer-in-curl-argv]"
+    fi
+    # negative, generalised: no BARE curl invocation may name a secret
+    # variable at all (word boundary so the scurl call lines do not match)
+    if grep -qE -- '(^|[^[:alnum:]_])curl.*\$(ASKEY|LMKEY|RKEY|BKEY)' "$G17_DIAG" 2>/dev/null; then
+        g17_bad="$g17_bad [secret-var-in-bare-curl-argv]"
+    fi
+    # positive: the safe replacement must exist, or the negatives pass
+    # vacuously on a deleted probe
+    grep -Fq 'scurl() {' "$G17_DIAG" 2>/dev/null \
+        || g17_bad="$g17_bad [no-scurl-helper]"
+    grep -Fq 'curl -K - "$@"' "$G17_DIAG" 2>/dev/null \
+        || g17_bad="$g17_bad [scurl-does-not-pipe-to-curl-K-stdin]"
+    if [ -z "$g17_bad" ]; then
+        pass "G17 phase7_diag.sh keeps every credential out of curl's argv (secret headers ride scurl's curl -K - stdin config)"
+    else
+        fail "G17 credential-in-argv regression:$g17_bad"
     fi
 fi
 

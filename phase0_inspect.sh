@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -u
 
+# Site values (M2 batch B2) come from /etc/systembuild/site.env (root:root
+# 0600, gitignored; create with: sudo bash phase8_site_env.sh). This read-only
+# phase-0 preflight must also work BEFORE that file exists, so missing values
+# degrade to "not found" output instead of failing closed.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+[ -r "$SITE_ENV" ] && . "$SITE_ENV"
+
 echo "=== 1. OS & KERNEL ==="
 hostnamectl
 
@@ -21,5 +28,9 @@ ss -tulnp
 sudo ufw status verbose
 
 echo -e "\n=== 5. USERS & WORKSPACE ==="
-grep -E "^(USERNAME|litellm|openclaw|mediabot):" /etc/passwd || true
-ls -la /home/USERNAME/Documents/SystemBuild 2>/dev/null || echo "Directory not found"
+if [ -n "${SITE_USER:-}" ]; then
+    grep -E "^(${SITE_USER}|litellm|openclaw|mediabot):" /etc/passwd || true
+else
+    echo "  (SITE_USER not set — /etc/systembuild/site.env not installed yet)"
+fi
+ls -la "${SITE_HOME:-/nonexistent}/Documents/SystemBuild" 2>/dev/null || echo "Directory not found"

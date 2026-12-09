@@ -628,7 +628,7 @@ def test_split_host_urls_from_env():
 def test_public_repo_no_secrets_tracked():
     """Public repo: no .env/.key/.pem/.out/.log/host-key file tracked"""
     section("Public-repo tracked-file hygiene")
-    # root runs this suite but the repo is owned by USERNAME, so git would abort
+    # root runs this suite but the repo is owned by the site user, so git would abort
     # with 'fatal: detected dubious ownership' — every git call therefore
     # carries -c safe.directory=<repo>.
     git_safe = ["git", "-c", "safe.directory=%s" % ROOT]

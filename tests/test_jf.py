@@ -8,7 +8,8 @@ sqlite file, and time.sleep(10) -> 0.05 so the scan poll finishes quickly.
 import json, os, re, sqlite3, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-SRC = "/home/USERNAME/Documents/SystemBuild/jellyfin_admin.sh"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                   "..", "jellyfin_admin.sh")
 TOKEN = "deadbeefcafe1234567890"
 
 def extract():
@@ -18,6 +19,16 @@ def extract():
     if not m:
         sys.exit("could not extract heredoc")
     return m.group(1)
+
+def prep(block_text, dbpath):
+    """Test-only substitutions (the real script is never touched): the DB
+    path -> a temp sqlite file, and time.sleep(10) -> 0.05. The base-URL
+    candidates are NOT rewritten into the text any more: the block reads
+    JF_PROBE_BASES from the environment (set per-run below), so no site
+    identifier is needed in this file either."""
+    return (block_text.replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
+                               'DB   = %r' % dbpath)
+            .replace("time.sleep(10)", "time.sleep(0.05)"))
 
 ITEMS = {"Items": [
     {"Name": "Ferris Bueller's Day Off",
@@ -102,7 +113,8 @@ def serve(state, port=0):
     return srv
 
 def run(block, port, action, name=""):
-    env = dict(os.environ, JF_ACTION=action, JF_NEWNAME=name)
+    env = dict(os.environ, JF_ACTION=action, JF_NEWNAME=name,
+               JF_PROBE_BASES="http://127.0.0.1:%d" % port)
     return subprocess.run([sys.executable, "-"], input=block,
                           capture_output=True, text=True, env=env)
 
@@ -128,11 +140,7 @@ make_db(dbpath)
 print("== 0. base-URL probe picks a reachable endpoint ==")
 srv = serve(State())
 port = srv.server_address[1]
-block = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                     '("http://127.0.0.1:%d",)' % port)
-            .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                     'DB   = %r' % dbpath)
-            .replace("time.sleep(10)", "time.sleep(0.05)"))
+block = prep(raw, dbpath)
 r = run(block, port, "--show")
 print(r.stdout.rstrip())
 check("exit 0", r.returncode == 0, r.stderr[-400:])
@@ -143,11 +151,7 @@ srv.shutdown()
 print("\n== 1. --show reports the scan task ==")
 st = State(); srv = serve(st); port = srv.server_address[1]
 block = block.replace("http://127.0.0.1:%d" % 0, "")  # no-op
-block_port = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                          '("http://127.0.0.1:%d",)' % port)
-                 .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                          'DB   = %r' % dbpath)
-                 .replace("time.sleep(10)", "time.sleep(0.05)"))
+block_port = prep(raw, dbpath)
 r = run(block_port, port, "--show")
 print(r.stdout.rstrip())
 check("exit 0", r.returncode == 0, r.stderr[-300:])
@@ -156,11 +160,7 @@ srv.shutdown()
 
 print("\n== 2. --scan triggers refresh and sees Running -> finished ==")
 st = State(); srv = serve(st); port = srv.server_address[1]
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:%d",)' % port)
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, port, "--scan")
 print(r.stdout.rstrip())
 check("exit 0", r.returncode == 0, r.stderr[-300:])
@@ -171,11 +171,7 @@ srv.shutdown()
 
 print("\n== 3. --server-name writes and reads back ==")
 st = State(); srv = serve(st); port = srv.server_address[1]
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:%d",)' % port)
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, port, "--server-name", "Family Media")
 print(r.stdout.rstrip())
 check("exit 0", r.returncode == 0, r.stderr[-300:])
@@ -187,11 +183,7 @@ srv.shutdown()
 print("\n== 4. rejected key -> clear message, exit 7 ==")
 st = State(); st.valid_token = "different-token"; srv = serve(st)
 port = srv.server_address[1]
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:%d",)' % port)
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, port, "--show")
 print(r.stdout.rstrip())
 check("exit 7", r.returncode == 7, r.returncode)
@@ -200,11 +192,7 @@ check("no traceback", "Traceback" not in r.stderr, r.stderr[-200:])
 srv.shutdown()
 
 print("\n== 5. nothing listening -> exit 5, no traceback ==")
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:9",)')
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, 9, "--show")
 print(r.stdout.rstrip())
 check("exit 5", r.returncode == 5, r.returncode)
@@ -212,11 +200,7 @@ check("no traceback", "Traceback" not in r.stderr, r.stderr[-200:])
 
 print("\n== 6. --subs reports what the TV is offered ==")
 st = State(); srv = serve(st); port = srv.server_address[1]
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:%d",)' % port)
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, port, "--subs")
 print(r.stdout.rstrip())
 check("exit 1 when a film has no Spanish subtitle", r.returncode == 1, r.returncode)
@@ -232,11 +216,7 @@ srv.shutdown()
 print("\n== 7. --subs with every film covered exits 0 ==")
 only_good = {"Items": ITEMS["Items"][:1]}
 st = State(items=only_good); srv = serve(st); port = srv.server_address[1]
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:%d",)' % port)
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, port, "--subs")
 print(r.stdout.rstrip())
 check("exit 0", r.returncode == 0, r.returncode)
@@ -246,11 +226,7 @@ srv.shutdown()
 print("\n== 8. --subs falls back to /Users/<id>/Items when /Items is empty ==")
 st = State(items={"Items": ITEMS["Items"][:1]}); st.items_direct = False
 srv = serve(st); port = srv.server_address[1]
-blk = (raw.replace('("http://VM_IP:8096", "http://127.0.0.1:8096")',
-                   '("http://127.0.0.1:%d",)' % port)
-          .replace('DB   = "/data/config/jellyfin/data/jellyfin.db"',
-                   'DB   = %r' % dbpath)
-          .replace("time.sleep(10)", "time.sleep(0.05)"))
+blk = prep(raw, dbpath)
 r = run(blk, port, "--subs")
 print(r.stdout.rstrip())
 check("exit 0 through the fallback", r.returncode == 0, r.returncode)

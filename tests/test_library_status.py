@@ -22,6 +22,12 @@ import tempfile
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    "..", "library_status.sh")
 
+# Site values (M2 batch B2): no real LAN value lives in this file. The
+# fixtures stand in for the VM's own answers, so the VM IP comes from the
+# environment with a loopback default — this test never reads
+# /etc/systembuild/site.env and never touches the LAN.
+VM_IP = os.environ.get("VM_IP", "127.0.0.1")
+
 fails = 0
 
 
@@ -51,6 +57,7 @@ def run(block_text, args, env_extra=None, stdin_text=None):
     script = os.path.join(d, "block.py")
     open(script, "w").write(block_text)
     env = dict(os.environ)
+    env["VM_IP"] = VM_IP
     env.update(env_extra or {})
     return subprocess.run([sys.executable, script] + args, input=stdin_text,
                           capture_output=True, text=True, env=env)
@@ -85,7 +92,7 @@ TORRENT = [{"name": "The.Breakfast.Club.1985.1080p.BluRay", "state": "downloadin
             "progress": 0.6, "size": 15_000_000_000, "category": "radarr",
             "save_path": "/data/torrents/movies", "eta": 1293}]
 TORRENT_OLD = [dict(TORRENT[0], save_path="/data/torrents")]
-VM_FILE = {"base": "http://VM_IP:8096",
+VM_FILE = {"base": "http://%s:8096" % VM_IP,
            "files": [{"path": "/data/media/movies/The Breakfast Club (1985)/"
                               "The Breakfast Club (1985) Bluray-1080p.mkv",
                       "size": 15_000_000_000, "mtime": "2026-11-19 22:10"},
@@ -99,7 +106,7 @@ VM_ITEM = {"name": "The Breakfast Club", "year": 1985,
            "runtime_min": 97, "sources": 1}
 CLIENT = {"id": 1, "name": "qBittorrent", "implementation": "QBittorrent",
           "enable": True,
-          "fields": [{"name": "host", "value": "VM_IP"},
+          "fields": [{"name": "host", "value": VM_IP},
                      {"name": "port", "value": 8080},
                      {"name": "useSsl", "value": False},
                      {"name": "urlBase", "value": None},
@@ -266,7 +273,7 @@ print("\n== download-client block ==")
 d = tempfile.mkdtemp()
 ids = os.path.join(d, "client_ids.txt")
 r = run(block("impl.lower()"), [write_json(d, "c.json", [CLIENT]), ids])
-check("prints host", "host=VM_IP" in r.stdout, r.stderr[-300:])
+check("prints host", "host=%s" % VM_IP in r.stdout, r.stderr[-300:])
 check("warns about the IP", "compose name 'gluetun'" in r.stdout)
 check("never prints the password", "********" not in r.stdout)
 check("ids file gets a trailing newline", open(ids).read() == "1\n",
@@ -282,7 +289,7 @@ fixed = json.load(open(out))
 check("sets the password", [f["value"] for f in fixed["fields"]
                             if f["name"] == "password"] == ["TEMP-PW"])
 check("leaves the host alone", [f["value"] for f in fixed["fields"]
-                                if f["name"] == "host"] == ["VM_IP"])
+                                if f["name"] == "host"] == [VM_IP])
 check("does not echo the secret", "TEMP-PW" not in r.stdout + r.stderr)
 
 print("\n== retry: only parked rows ==")

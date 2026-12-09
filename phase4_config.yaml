@@ -1,9 +1,11 @@
 # =============================================================================
-# SystemBuild Phase 4 — Nous Hermes Agent configuration (host: HOSTNAME)
+# SystemBuild Phase 4 — Nous Hermes Agent configuration
+# (host: ${HOST_NAME} — filled at install time from /etc/systembuild/site.env;
+# M2 batch B2: site identifiers removed from this tracked template)
 # =============================================================================
 # Canonical, reviewable source (do not hand-edit the installed copy — edit this,
 # then re-run phase4_apply.sh, which installs it verbatim):
-#   /home/USERNAME/Documents/SystemBuild/phase4_config.yaml
+#   ${SITE_HOME}/Documents/SystemBuild/phase4_config.yaml
 # Installed to:
 #   /var/lib/hermes/config.yaml   (600 hermes:hermes)
 #     — Hermes resolves its config at $HERMES_HOME/config.yaml, and the systemd

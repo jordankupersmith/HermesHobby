@@ -255,11 +255,14 @@ grep -Fq 'EnvironmentFile=/etc/hermes/hermes.env' "$APPLY" \
     && pass "env file loaded by both embedded units (required form; no leading dash)" \
     || fail "EnvironmentFile missing/non-required in the embedded units"
 APPLY_CODE="$(grep -v '^[[:space:]]*#' "$APPLY")"
-BADCHOWN="$(printf '%s\n' "$APPLY_CODE" | grep -nE '^[[:space:]]*chown' | grep -E 'USERNAME|mediabot' | grep -Fv 'USERNAME:USERNAME "$LOG"' || true)"
+# M2 batch B — the agent user's name lives in site.env, so this guardrail is
+# STRUCTURAL: it flags any chown that references the ${SITE_USER} variable
+# (or mediabot) outside the one exempted log-handback line.
+BADCHOWN="$(printf '%s\n' "$APPLY_CODE" | grep -nE '^[[:space:]]*chown' | grep -E '\$\{SITE_USER\}|mediabot' | grep -Fv '${SITE_USER}:${SITE_USER}" "$LOG"' || true)"
 if [ -z "$BADCHOWN" ]; then
-    pass "chown usage: hermes state gets hermes:hermes; only the log lands with USERNAME"
+    pass "chown usage: hermes state gets hermes:hermes; only the log lands with \${SITE_USER}"
 else
-    fail "phase4_apply.sh grants USERNAME/mediabot ownership beyond the log chown:$BADCHOWN"
+    fail "phase4_apply.sh grants site-user(\${SITE_USER})/mediabot ownership beyond the log chown:$BADCHOWN"
 fi
 
 section "G10 — idempotency + fail-closed behavior in the apply script"

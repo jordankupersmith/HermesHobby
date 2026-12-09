@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
 # Phase 4 live smoke — READ-ONLY, run AFTER phase4_apply.sh succeeded.
-# Host: HOSTNAME
+# Host: ${HOST_NAME} (from site.env)
 #
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase4_diag.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase4_diag.sh
 #
 # SAFETY:
 #   * Prints NO secret values — API_SERVER_KEY / LITELLM master key are read

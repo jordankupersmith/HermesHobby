@@ -1,9 +1,11 @@
 # =============================================================================
-# SystemBuild Phase 3 — LiteLLM proxy configuration (host: HOSTNAME)
+# SystemBuild Phase 3 — LiteLLM proxy configuration
+# (host: ${HOST_NAME} — filled at install time from /etc/systembuild/site.env;
+# M2 batch B2: site identifiers removed from this tracked template)
 # =============================================================================
 # Canonical, reviewable source (do not edit the installed copy — edit this,
 # then re-run phase3_apply.sh, which installs it verbatim):
-#   /home/USERNAME/Documents/SystemBuild/phase3_config.yaml
+#   ${SITE_HOME}/Documents/SystemBuild/phase3_config.yaml
 # Installed to:
 #   /etc/litellm/config.yaml   (640 root:litellm)
 #
@@ -49,9 +51,16 @@
 #   live debugging 2026-11-07). All three are set per-deployment in
 #   litellm_params.extra_headers (documented for the openai/ provider in
 #   the LiteLLM config.yaml docs), so every upstream request carries them:
-#     User-Agent:         HOSTNAME-litellm-proxy/1.0
-#     X-Title:            HOSTNAME-local-agent-stack
-#     x-opencode-session: HOSTNAME-litellm-proxy-01
+#     User-Agent:         litellm-proxy/1.0
+#     X-Title:            local-agent-stack
+#     x-opencode-session: litellm-proxy-01
+#   SITE NOTE (M2 batch B2): the values used to be prefixed with this site's
+#   hostname (from /etc/systembuild/site.env). The prefix was a label, not a
+#   functional value, and the hostname is a tracked-tree identifier — so the
+#   labels are now site-neutral and the file installs verbatim. A deployer
+#   who wants the hostname back may prefix these three values with ${HOST_NAME}
+#   (from site.env) at install time; OpenCode Go only requires the three
+#   header NAMES and a stable session ID.
 #   NOTE: the session ID is a DEPLOYMENT-LEVEL stable ID — compliant and
 #   sufficient for this single-user local proxy. Phase 4 (Hermes) may
 #   revisit per-conversation session IDs (e.g. via a LiteLLM callback that
@@ -74,9 +83,9 @@ model_list:
       api_base: https://opencode.ai/zen/go/v1
       api_key: os.environ/ZEN_API_KEY
       extra_headers:                      # sent on EVERY upstream request
-        User-Agent: HOSTNAME-litellm-proxy/1.0
-        X-Title: HOSTNAME-local-agent-stack
-        x-opencode-session: HOSTNAME-litellm-proxy-01
+        User-Agent: litellm-proxy/1.0
+        X-Title: local-agent-stack
+        x-opencode-session: litellm-proxy-01
 
   # -- allowed model 2/3 (fallback 1): kimi-k2.7-code --------------------------
   - model_name: kimi-k2.7-code
@@ -85,9 +94,9 @@ model_list:
       api_base: https://opencode.ai/zen/go/v1
       api_key: os.environ/ZEN_API_KEY
       extra_headers:
-        User-Agent: HOSTNAME-litellm-proxy/1.0
-        X-Title: HOSTNAME-local-agent-stack
-        x-opencode-session: HOSTNAME-litellm-proxy-01
+        User-Agent: litellm-proxy/1.0
+        X-Title: local-agent-stack
+        x-opencode-session: litellm-proxy-01
 
   # -- allowed model 3/3 (fallback 2 / free safety net): beam-free -------------
   - model_name: beam-free
@@ -96,9 +105,9 @@ model_list:
       api_base: https://opencode.ai/zen/go/v1
       api_key: os.environ/ZEN_API_KEY
       extra_headers:
-        User-Agent: HOSTNAME-litellm-proxy/1.0
-        X-Title: HOSTNAME-local-agent-stack
-        x-opencode-session: HOSTNAME-litellm-proxy-01
+        User-Agent: litellm-proxy/1.0
+        X-Title: local-agent-stack
+        x-opencode-session: litellm-proxy-01
 
 # Router behavior: the fallback chain + sane retry/timeout/cooldown defaults.
 router_settings:

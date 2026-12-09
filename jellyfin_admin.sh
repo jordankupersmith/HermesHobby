@@ -23,9 +23,22 @@
 
 set -uo pipefail
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file. This script writes through
+# the VM's APIs, so it fails closed when neither source provides them.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+: "${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}"
+: "${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}"
+
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes
    -o UserKnownHostsFile=/etc/media-vm/known_hosts)
-VM=USERNAME@VM_IP
+VM="${SITE_USER}@${VM_IP}"
 ACTION=""
 NEWNAME=""
 APPLY=0
@@ -64,9 +77,12 @@ if [ "$APPLY" -eq 1 ] && [ "$ACTION" != "--remove-item" ]; then
 fi
 [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo bash $0" >&2; exit 1; }
 
+# JF_PROBE_BASES: Jellyfin base-URL candidates, VM bind first then loopback
+# (the compose file pins the published port to ${VM_IP} — see site.env).
+JF_PROBE_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096" \
 ssh "${K[@]}" -o ConnectTimeout=15 "$VM" \
-    "sudo env JF_ACTION=$(printf %q "$ACTION") JF_NEWNAME=$(printf %q "$NEWNAME") JF_APPLY=$APPLY JF_OUTPUT=$(printf %q "${JF_OUTPUT:-}") python3 -" <<'PY'
-import json, os, re, sqlite3, subprocess, sys, tempfile, time
+    "sudo env JF_PROBE_BASES=$(printf %q "$JF_PROBE_BASES") JF_ACTION=$(printf %q "$ACTION") JF_NEWNAME=$(printf %q "$NEWNAME") JF_APPLY=$APPLY JF_OUTPUT=$(printf %q "${JF_OUTPUT:-}") python3 -" <<'PY'
+import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 
 BASE = None
@@ -81,12 +97,16 @@ def json_status(status, item=None):
     if json_output:
         out(json.dumps({"status": status, "item": item}, ensure_ascii=False))
 
-# The compose file publishes "VM_IP:8096:8096/tcp", so Docker binds
+# The compose file publishes "${VM_IP}:8096:8096/tcp" (${VM_IP} comes from
+# site.env), so Docker binds
 # ONLY the VM's LAN address: 127.0.0.1:8096 refuses inside the VM by design
 # (and diag S6 relies on the same binding to stay off the physical LAN).
 # Probe the VM IP first, then loopback for a differently-bound deployment.
+# The candidate list is built by the shell into JF_PROBE_BASES; the localhost
+# default below keeps the quoted heredoc free of any site identifier.
 def pick_base():
-    for cand in ("http://VM_IP:8096", "http://127.0.0.1:8096"):
+    for cand in os.environ.get(
+            "JF_PROBE_BASES", "http://127.0.0.1:8096").split(","):
         try:
             with urllib.request.urlopen(cand + "/System/Info/Public", timeout=10) as r:
                 r.read()
@@ -97,7 +117,9 @@ def pick_base():
 
 BASE = pick_base()
 if BASE is None:
-    out("  Jellyfin is not answering on VM_IP:8096 or 127.0.0.1:8096.")
+    out("  Jellyfin is not answering on %s."
+        % " or ".join(os.environ.get(
+            "JF_PROBE_BASES", "http://127.0.0.1:8096").split(",")))
     out("  Check the container before anything else:")
     out("    ssh <vm> 'sudo docker ps --filter name=jellyfin --format \"{{.Status}}\"'")
     sys.exit(5)
@@ -137,7 +159,11 @@ def api(path, token=None, method="GET", body=None, allow=()):
 
 # --- find an existing API key without printing it ---------------------------
 def find_token():
-    tmp = tempfile.mktemp(suffix=".db")
+    # mkdtemp (not mktemp): the copy of the Jellyfin DB holds an API key, so
+    # it must land in a private 0700 directory that no other user can race
+    # or read. The whole directory is removed in the finally block.
+    tmpdir = tempfile.mkdtemp(prefix="jellyfin-db-")
+    tmp = os.path.join(tmpdir, "jellyfin.db")
     try:
         subprocess.run(["cp", DB, tmp], check=True)
         # WAL sidecar so a busy DB still reads consistently
@@ -160,9 +186,11 @@ def find_token():
                 return row[0], t
         return None, ",".join(cand) or "no *apikey* table"
     finally:
-        for p in (tmp, tmp + "-wal", tmp + "-shm"):
-            try: os.unlink(p)
-            except OSError: pass
+        try:
+            con.close()
+        except Exception:
+            pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 token, where = find_token()
 if not token:

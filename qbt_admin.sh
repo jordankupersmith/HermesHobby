@@ -13,9 +13,9 @@
 #   sudo bash qbt_admin.sh --fix-category-paths
 #
 # Why a Host header: qBittorrent validates the Host header and CSRF Referer, so
-# a plain request to VM_IP:8080 is rejected even with the right
-# password. The WebUI is VM-only (never on the LAN) — this runs on HOSTNAME and
-# talks to the VM-side published port.
+# a plain request to ${VM_IP}:8080 is rejected even with the right
+# password. The WebUI is VM-only (never on the LAN) — this runs on ${HOST_NAME}
+# (from site.env) and talks to the VM-side published port.
 #
 # Secrets: the WebUI password is read from $QB_PASS, else
 # /etc/media-vm/qbt_webui_password (600 root:root — written by --set-password),
@@ -24,8 +24,21 @@
 
 set -uo pipefail
 
-QB="http://VM_IP:8080"
-RD="http://VM_IP:7878"
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file. This script writes through
+# the VM's APIs, so it fails closed when neither source provides them.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+: "${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}"
+: "${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}"
+
+QB="http://${VM_IP}:8080"
+RD="http://${VM_IP}:7878"
 ENVF=/opt/media-assistant/.env
 # fix 71 — the permanent WebUI credential. qBittorrent generates a NEW temporary
 # password every time it starts with no password configured, so a container
@@ -49,7 +62,7 @@ TMP="$(mktemp -d)"
 trap 'rm -f "$JAR"; rm -rf "$TMP"' EXIT
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes
    -o UserKnownHostsFile=/etc/media-vm/known_hosts)
-VM=USERNAME@VM_IP
+VM="${SITE_USER}@${VM_IP}"
 
 [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo bash $0" >&2; exit 1; }
 
@@ -285,6 +298,17 @@ qb() {  # qb <path> [curl args...]
         "$@" "$QB$path"
 }
 
+rd_curl() {  # rd_curl <api-key> [curl args...] — GET with the key, never in argv
+    # audit M3 (2026-12-04): a credential must not ride curl's argv —
+    # /proc/*/cmdline is world-readable, so `ps` showed the Radarr key to
+    # every local user. The X-Api-Key header is fed to curl as a `-K -`
+    # config on a pipe instead, so the exec'd argv holds only flags + URL.
+    # Fail-closed: a value containing a double quote breaks the config line
+    # and aborts the probe — it cannot leak. Keys from .env are hex-safe.
+    local key="$1"; shift
+    printf 'header = "X-Api-Key: %s"\n' "$key" | curl -sS -m 20 -K - "$@"
+}
+
 qb_pass() {
     # Prints the CURRENT WebUI password on stdout; the provenance line goes to
     # stderr, so the secret never lands in captured output.
@@ -343,8 +367,19 @@ qb_login() {
         [ -n "${pass:-}" ] || continue
         [ "$tried" -lt 2 ] || break
         tried=$((tried + 1))
-        r="$(qb /api/v2/auth/login --data-urlencode 'username=admin' \
-                --data-urlencode "password=$pass" --data 'referer=http://localhost:8080/')"
+        # audit M3 (2026-12-04): the password must not appear in curl's argv —
+        # /proc/*/cmdline is world-readable, so `ps` showed every login
+        # attempt's password to any local user. python3 takes it from the
+        # environment (environ is owner-only), urlencodes it, and hands curl a
+        # config on a pipe; the exec'd argv is just `-K -` + URL. The POST body
+        # is byte-identical to the old --data-urlencode trio (same form
+        # fields: username=admin, password=<pass>, referer=localhost:8080).
+        r="$(QBT_PW="$pass" python3 -c '
+import os, sys, urllib.parse
+body = "username=admin&password=" + urllib.parse.quote_plus(os.environ["QBT_PW"]) \
+       + "&referer=http://localhost:8080/"
+sys.stdout.write("data = \"%s\"\n" % body)
+' | qb /api/v2/auth/login -K -)"
         case "$r" in
             Ok*)
                 echo "  qBittorrent login: OK (source: $src)"
@@ -575,7 +610,7 @@ for t in d:
     local rdk_ q
     rdk_="$(rdk)"
     if [ -n "${rdk_:-}" ]; then
-        q="$(curl -sS -m 20 -H "X-Api-Key: $rdk_" \
+        q="$(rd_curl "$rdk_" \
             "$RD/api/v3/queue?pageSize=100&includeUnknownMovieItems=true" 2>/dev/null \
             | PAT="$pattern" python3 -c '
 import json,sys,os,re
@@ -919,7 +954,7 @@ cmd_set_password() {
             || echo "  restart FAILED - Radarr may stay banned for up to an hour"
         local C=""
         for _ in $(seq 1 90); do
-            C="$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://VM_IP:8080/ 2>/dev/null)"
+            C="$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://${VM_IP}:8080/ 2>/dev/null)"
             [ "$C" = "200" ] && break
             sleep 1
         done
@@ -993,7 +1028,7 @@ cmd_import_downloads() {
 
     if [ "$force" != "--force" ]; then
         local active
-        active="$(curl -sS -m 20 -H "X-Api-Key: $key" \
+        active="$(rd_curl "$key" \
             "$RD/api/v3/queue?pageSize=100&includeUnknownMovieItems=true" 2>/dev/null \
             | python3 -c '
 import json,sys

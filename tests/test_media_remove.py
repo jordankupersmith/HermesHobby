@@ -302,6 +302,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 export JF_ACTION="$ACTION" JF_NEWNAME="$NAME" JF_APPLY="$APPLY"
+export JF_PROBE_BASES="${JF_TEST_BASE}"
 exec python3 %s
 '''
 
@@ -312,12 +313,15 @@ def jellyfin_block():
     if not m:
         sys.exit("could not extract the jellyfin_admin.sh python block")
     block = m.group(1)
-    probe = '("http://VM_IP:8096", "http://127.0.0.1:8096")'
+    # M2 batch B2: the base-URL candidates no longer sit in the block text —
+    # the block reads JF_PROBE_BASES from the environment (the stub exports it
+    # from JF_TEST_BASE). Assert that shape, then redirect only the DB path.
+    if "JF_PROBE_BASES" not in block:
+        sys.exit("jellyfin_admin.sh block changed: JF_PROBE_BASES probe missing")
     db = 'DB   = "/data/config/jellyfin/data/jellyfin.db"'
-    if block.count(probe) != 1 or block.count(db) != 1:
+    if block.count(db) != 1:
         sys.exit("jellyfin_admin.sh block changed: cannot redirect probe/DB")
-    return (block.replace(probe, '(os.environ["JF_TEST_BASE"],)')
-                 .replace(db, 'DB   = os.environ["JF_TEST_DB"]'))
+    return block.replace(db, 'DB   = os.environ["JF_TEST_DB"]')
 
 
 # ---- fixtures ----------------------------------------------------------------
@@ -383,6 +387,13 @@ class Fixture:
             fh.write('#!/bin/sh\nif [ "$1" = "-u" ]; then echo 0; else exec %s "$@"; fi\n'
                      % real_id)
         os.chmod(os.path.join(self.shim_dir, "id"), 0o755)
+        # M2 batch B2: the qBt-password discovery hop used to ssh the literal
+        # site target (fails fast, unroutable). The VM target now comes from
+        # the environment, so shim ssh to exit 255 immediately — same
+        # "discovery yields nothing" outcome, still no real network.
+        with open(os.path.join(self.shim_dir, "ssh"), "w") as fh:
+            fh.write('#!/bin/sh\necho "ssh shim (no VM in tests)" >&2\nexit 255\n')
+        os.chmod(os.path.join(self.shim_dir, "ssh"), 0o755)
 
         with open(self.envf, "w") as fh:
             fh.write("RADARR_API_KEY=%s\n" % RD_KEY)
@@ -428,6 +439,10 @@ class Fixture:
             "PATH": self.shim_dir + os.pathsep + os.environ.get("PATH", ""),
             "RD_BASE": self.rd_url,
             "QB_BASE": self.qb_url,
+            # M2 batch B2: the site values are env-supplied (no
+            # /etc/systembuild/site.env dependency); the ssh hop is a PATH shim.
+            "VM_IP": "127.0.0.1",
+            "SITE_USER": "testuser",
             "QBPWF": os.path.join(self.dir, "no-qbt-password"),
             "ENVF": self.envf,
             "MEDIA_ASSISTANT_DB": self.db,

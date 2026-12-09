@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
 # Phase 5 live smoke — READ-ONLY, run AFTER phase5_apply.sh succeeded.
-# Host: HOSTNAME
+# Host: ${HOST_NAME} (from site.env)
 #
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase5_diag.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase5_diag.sh
 #
 # SAFETY:
 #   * Prints NO secret values — VPNProvider credentials in /etc/media-vm/vpn.env
@@ -27,13 +27,13 @@
 #       tree, 1001:1001 stack PUID/PGID (no passwd entry, no sudo), qBt 5.x
 #       [BitTorrent] Session\* pre-seed markers
 #   S4  containers: seven clearnet Up (not unhealthy/restarting), ports bound
-#       to VM_IP only (no 0.0.0.0 AND no [::]), gluetun (healthy) /
+#       to ${VM_IP} only (no 0.0.0.0 AND no [::]), gluetun (healthy) /
 #       qbittorrent state matches the vpn.env credential gate
-#   S5  Jellyfin reachable VM-side AND via the LAN relay (HOST_LAN_IP:8096)
+#   S5  Jellyfin reachable VM-side AND via the LAN relay (${LAN_IP}:8096)
 #       + the 7359/udp discovery relay pinned to the LAN IP + host Caddy TLS
-#       terminator on HOST_LAN_IP:8443 (Jellyseerr family requests UI)
+#       terminator on ${LAN_IP}:8443 (Jellyseerr family requests UI)
 #   S6  LAN isolation: *arr/qBt/jellyseerr ports answer NOTHING on
-#       HOST_LAN_IP; no :80/:443/:2019 listener; media-vm-lan-guard active,
+#       ${LAN_IP}; no :80/:443/:2019 listener; media-vm-lan-guard active,
 #       pivot DROPs at the TOP of FORWARD, and a live in-VM probe that must
 #       NOT reach 192.168.1.1
 #   S7  kill-switch live: VM ufw deny rows + DOCKER-USER drops (egress pairs
@@ -41,14 +41,50 @@
 #       when running
 #   S8  Phase 3/4 untouched: litellm/hermes-serve/hermes-api active,
 #       listeners strictly 127.0.0.1 on 4000/8642/9119
-#   S9  host posture: SSH listeners, ufw default deny incoming, USERNAME home
+#   S9  host posture: SSH listeners, ufw default deny incoming, ${SITE_USER} home
 #   S10 /opt/media-assistant/.env harvest: line-shape + key names (masked)
 # =============================================================================
 
 set -uo pipefail
 
-OUTDIR=/tmp/opencode
-mkdir -p "$OUTDIR"
+# ---- site config (M2 batch A: identifiers are NOT tracked in this file) ----
+# Values come from /etc/systembuild/site.env (root:root 0600, gitignored);
+# create it with: sudo bash phase8_site_env.sh. OPERATIONAL script: no
+# placeholder fallback — fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+LAN_SUBNET_RE="$(printf '%s' "$LAN_SUBNET" | sed 's/[.]/\\./g')"
+
+# P8-A3 / fix H2 (2026-12-04) — the probe JSON written into OUTDIR below can
+# embed credential-bearing service payloads, so it must never land in a
+# shared, world-traversable temp dir. OUTDIR is now a private mktemp -d dir
+# (0700 by construction; umask 077 keeps every file inside it 600) that the
+# EXIT trap removes. The old fixed /tmp/opencode path is gone on purpose.
+umask 077
+OUTDIR="$(mktemp -d /run/systembuild-diag.XXXXXX 2>/dev/null || true)"
+[ -n "$OUTDIR" ] || OUTDIR="$(mktemp -d /tmp/systembuild-diag.XXXXXX 2>/dev/null || true)"
+if [ -z "$OUTDIR" ]; then
+    echo "ERROR: mktemp -d failed — refusing to write probe output into any shared dir" >&2
+    exit 1
+fi
+trap 'rm -rf "$OUTDIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 DEB_KEY=/etc/media-vm/deploy_ed25519
 DEB_KH=/etc/media-vm/known_hosts
@@ -56,8 +92,7 @@ VPN_ENV_HOST=/etc/media-vm/vpn.env
 MEDIA_ASSISTANT_ENV=/opt/media-assistant/.env
 VM_NAME=media-vm
 VM_MAC=52:54:00:6d:65:6d
-VM_IP=VM_IP
-LAN_IP=HOST_LAN_IP
+# VM_IP / LAN_IP come from site.env (identifiers redacted — M2 batch A).
 MEDIA_LV=/dev/ubuntu-vg/media
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -75,7 +110,7 @@ echo
 
 # fix 10 — same dedicated known_hosts as phase5_apply.sh (never root's own)
 ssh_opts=(-i "$DEB_KEY" -o IdentitiesOnly=yes -o UserKnownHostsFile="$DEB_KH" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6)
-vmrun() { ssh "${ssh_opts[@]}" USERNAME@VM_IP "$@" 2>/dev/null; }
+vmrun() { ssh "${ssh_opts[@]}" "$SITE_USER@$VM_IP" "$@" 2>/dev/null; }
 
 # masked .env line-shape validator (same rules as phase5_apply.sh V7,
 # phase3/phase4 V8/G8 — values NEVER echoed)
@@ -198,16 +233,16 @@ if [ "$SSH_UP" -eq 1 ]; then
         *) fail "/data mounted unexpectedly: $MOUNT" ;;
     esac
     OWN="$(vmrun "stat -c '%u:%g' /data" 2>/dev/null)"
-    [ "$OWN" = "1001:1001" ] && pass "/data owned 1001:1001 (stack PUID/PGID — no sudo, not USERNAME)" \
+    [ "$OWN" = "1001:1001" ] && pass "/data owned 1001:1001 (stack PUID/PGID — no sudo, not ${SITE_USER})" \
                              || fail "/data ownership: '$OWN' (want 1001:1001)"
     # fix 43 — the stack uid must be account-less INSIDE the guest (the host's
     # uid 1001 is 'hermes'; the raw LV is only ever interpreted in the guest)
     U1001="$(vmrun "getent passwd 1001 2>/dev/null" 2>/dev/null)"
     [ -z "$U1001" ] && pass "guest has NO passwd entry for uid 1001 (numeric stack uid — fix 43)" \
                     || fail "guest uid 1001 is a real account: $U1001"
-    JUID="$(vmrun "id -u USERNAME 2>/dev/null" 2>/dev/null)"
-    [ "$JUID" = "1000" ] && pass "guest USERNAME is uid 1000 (admin/login only)" \
-                         || fail "guest USERNAME uid: '$JUID' (want 1000)"
+    JUID="$(vmrun "id -u ${SITE_USER} 2>/dev/null" 2>/dev/null)"
+    [ "$JUID" = "1000" ] && pass "guest ${SITE_USER} is uid 1000 (admin/login only)" \
+                         || fail "guest ${SITE_USER} uid: '$JUID' (want 1000)"
     TREE="$(vmrun "ls /data" 2>/dev/null | tr '\n' ' ')"
     echo "  /data tree: $TREE"
     echo "$TREE" | grep -q torrents && echo "$TREE" | grep -q media \
@@ -332,20 +367,25 @@ if [ "$SSH_UP" -eq 1 ]; then
     # fix 60 — OpenSubtitles.com returns HTTP 426 to any Bazarr below 1.5.4,
     # so the running image is a functional requirement: verify it, not the UI.
     BZ_IMG="$(vmrun "sudo docker inspect -f '{{.Config.Image}}' bazarr 2>/dev/null" 2>/dev/null)"
+    # Digest-pinned compose: docker records the exact digest ref on containers
+    # created from it. Accept the tag ref (pre-pin containers) or THE exact
+    # digest of record — nothing else (e.g. 1.5.5, a re-pointed tag) passes.
     case "$BZ_IMG" in
         *bazarr:1.5.6) pass "bazarr image $BZ_IMG (OpenSubtitles.com 1.5.4 gate satisfied — fix 60)" ;;
+        *bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a) \
+                       pass "bazarr image $BZ_IMG digest-pinned (OpenSubtitles.com 1.5.4 gate satisfied — fix 60)" ;;
         *)             fail "bazarr image '${BZ_IMG:-absent}' — OSC rejects <1.5.4 with HTTP 426 (fix 60)" ;;
     esac
     PORTS="$(vmrun "sudo docker ps --format '{{.Names}}\t{{.Ports}}'" 2>/dev/null)"
     echo "$PORTS" | sed 's/^/  |ports| /'
     if echo "$PORTS" | grep -qE '0\.0\.0\.0'; then
-        fail "a container port is published on 0.0.0.0 (must bind VM_IP)"
+        fail "a container port is published on 0.0.0.0 (must bind $VM_IP)"
     elif echo "$PORTS" | grep -Fq '[::]'; then
-        fail "a container port is published on [::] (IPv6 wildcard — must bind VM_IP)"
-    elif echo "$PORTS" | grep -Fq 'VM_IP'; then
-        pass "published ports bind VM_IP only (no 0.0.0.0, no [::])"
+        fail "a container port is published on [::] (IPv6 wildcard — must bind $VM_IP)"
+    elif echo "$PORTS" | grep -Fq "$VM_IP"; then
+        pass "published ports bind $VM_IP only (no 0.0.0.0, no [::])"
     else
-        note "no VM_IP bind text found — verify mappings above"
+        note "no $VM_IP bind text found — verify mappings above"
     fi
     if [ "$VPN_HAS_CREDS" -eq 1 ]; then
         # fix 52 — "Up 5 seconds (unhealthy)" / "(health: starting)" must FAIL.
@@ -407,7 +447,7 @@ else
 fi
 code=$(curl -s -m 10 -o "$OUTDIR/p5_jfin_lan.json" -w '%{http_code}' "http://$LAN_IP:8096/System/Info/Public" 2>/dev/null || true)
 echo "  LAN relay http://$LAN_IP:8096/System/Info/Public -> HTTP $code"
-[ "$code" = "200" ] && pass "Jellyfin answers through the HOST_LAN_IP:8096 relay" \
+[ "$code" = "200" ] && pass "Jellyfin answers through the ${LAN_IP}:8096 relay" \
                     || fail "LAN relay -> HTTP $code (proxy/socket down, or jellyfin still starting)"
 # fix 58 — the server version must match the 12.z image pin. A 10.10.6 server is
 # what made the sideloaded Tizen client (jellyfin-web 12.z) fail every play.
@@ -516,7 +556,7 @@ done
 [ "$STRAY" -eq 0 ] && pass "no host listeners on :80, :443 or :2019 (admin off / no redirect)"
 # fix 2 — VM->LAN pivot guard, live evidence: unit active, DROPs at the TOP of
 # FORWARD (above libvirt's permissive LIBVIRT_FW* hooks), and an in-VM probe
-# that must NOT reach the LAN default gateway. (HOST_LAN_IP:22 would
+# that must NOT reach the LAN default gateway. (${LAN_IP}:22 would
 # traverse host INPUT, not FORWARD — not a valid probe.)
 if systemctl is-active --quiet media-vm-lan-guard.service; then
     pass "media-vm-lan-guard.service active (FORWARD-top pivot DROPs pinned)"
@@ -628,10 +668,10 @@ fi
 # S9 — host posture (SSH/UFW/LVM)
 # -----------------------------------------------------------------------------
 echo
-echo "--- S9: host posture (SSH, ufw default, USERNAME) ---"
+echo "--- S9: host posture (SSH, ufw default, ${SITE_USER}) ---"
 L22="$(ss -tlnH 'sport = :22' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' '|')"
 echo "  ssh: $L22"
-[ "$L22" = "127.0.0.1:22|HOST_LAN_IP:22|" ] && pass "SSH listeners unchanged" \
+[ "$L22" = "127.0.0.1:22|${LAN_IP}:22|" ] && pass "SSH listeners unchanged" \
                                               || fail "SSH listener set changed: $L22"
 if ufw status 2>/dev/null | head -n1 | grep -q active; then
     pass "ufw active"
@@ -649,33 +689,33 @@ esac
 # the old substring test was satisfied by the SSH row, so a missing 8096 rule
 # could still "pass".
 UFWS="$(ufw status 2>/dev/null)"
-UFW_ROW_8096='^8096/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
-UFW_ROW_7359='^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
+UFW_ROW_8096="^8096/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
+UFW_ROW_7359="^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
 # fix 52 — family requests UI (host Caddy TLS terminator)
-UFW_ROW_8443='^8443/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
+UFW_ROW_8443="^8443/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
 UFW_ANY_ROW='^(8096/tcp|7359/udp|8443/tcp)( \(v6\))?( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)'
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_8096"; then
-    pass "ufw allows 8096/tcp from 192.168.1.0/24 only (exact row)"
+    pass "ufw allows 8096/tcp from ${LAN_SUBNET} only (exact row)"
 else
-    fail "ufw has no '8096/tcp ... ALLOW 192.168.1.0/24' row"
+    fail "ufw has no '8096/tcp ... ALLOW ${LAN_SUBNET}' row"
 fi
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_7359"; then
-    pass "ufw allows 7359/udp from 192.168.1.0/24 only (exact row)"
+    pass "ufw allows 7359/udp from ${LAN_SUBNET} only (exact row)"
 else
-    fail "ufw has no '7359/udp ... ALLOW 192.168.1.0/24' row"
+    fail "ufw has no '7359/udp ... ALLOW ${LAN_SUBNET}' row"
 fi
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_8443"; then
-    pass "ufw allows 8443/tcp from 192.168.1.0/24 only (exact row — family requests UI)"
+    pass "ufw allows 8443/tcp from ${LAN_SUBNET} only (exact row — family requests UI)"
 else
-    fail "ufw has no '8443/tcp ... ALLOW 192.168.1.0/24' row"
+    fail "ufw has no '8443/tcp ... ALLOW ${LAN_SUBNET}' row"
 fi
 if printf '%s\n' "$UFWS" | grep -qE "$UFW_ANY_ROW"; then
     fail "wildcard-source 8096/7359/8443 allow present (must be LAN-subnet only)"
 else
     pass "no wildcard-source 8096/7359/8443 allow"
 fi
-JP="$(stat -c '%U:%G %a' /home/USERNAME 2>/dev/null)"
-[ "$JP" = "USERNAME:USERNAME 750" ] && pass "/home/USERNAME 750 USERNAME:USERNAME" || fail "/home/USERNAME: $JP"
+JP="$(stat -c '%U:%G %a' "$SITE_HOME" 2>/dev/null)"
+[ "$JP" = "${SITE_USER}:${SITE_USER} 750" ] && pass "$SITE_HOME 750 ${SITE_USER}:${SITE_USER}" || fail "$SITE_HOME: $JP"
 # fix 71 — the permanent qBt WebUI credential (written by
 # `qbt_admin.sh --set-password`). Optional on a brand-new install, but if it
 # exists it must stay root-only: every helper reads it.
@@ -937,7 +977,7 @@ fi
 # SIGTERM as `status=143` + `Failed with result 'exit-code'`.
 # fix 88 — only errors from the unit's CURRENT run count. On the 2026-11-19 boot
 # the host reached network-online.target at 02:14:00.4, but the DHCP address
-# HOST_LAN_IP did not exist until ~02:14:26: the discovery relay and Caddy both
+# ${LAN_IP} did not exist until ~02:14:26: the discovery relay and Caddy both
 # failed to bind and systemd restarted them. A later `Started` (or `Listening on`
 # for a socket unit) makes those lines history; a unit that is STILL failing has
 # no later start, so its errors keep being reported.

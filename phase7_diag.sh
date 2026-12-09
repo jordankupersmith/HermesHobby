@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
 # Phase 7 live audit — READ-ONLY, run AFTER phase7_apply.sh succeeded.
-# Host: HOSTNAME
+# Host: ${HOST_NAME} (from site.env)
 #
 #   sudo bash /usr/local/sbin/phase7/phase7_diag.sh
-#   (or: sudo bash /home/USERNAME/Documents/SystemBuild/phase7_diag.sh)
+#   (or: sudo bash ${SITE_HOME}/Documents/SystemBuild/phase7_diag.sh)
 #
 # SAFETY:
 #   * Prints NO secret values. Keys/passwords/tokens are read from the 600
@@ -22,7 +22,7 @@
 #       units (active), 9 docker containers (Up, not unhealthy/restarting;
 #       gluetun+qbittorrent start-gated on vpn.env credentials)
 #   S2  listener & LAN surface audit: only :22/:8096/:8443 TCP and
-#       :7359/:8443(QUIC) UDP on HOST_LAN_IP; :4000/:8642/:9119 strictly on
+#       :7359/:8443(QUIC) UDP on ${LAN_IP}; :4000/:8642/:9119 strictly on
 #       127.0.0.1; no wildcard TCP listeners anywhere
 #   S3  firewall & pivot-guard audit: ufw active + LAN-subnet-only rows,
 #       media-vm-lan-guard DROPs at the TOP of FORWARD, live VM->192.168.1.1
@@ -57,8 +57,23 @@
 
 set -uo pipefail
 
-OUTDIR=/tmp/opencode
-mkdir -p "$OUTDIR"
+# P8-A3 / fix H2 (2026-12-04) — the probe JSON written into OUTDIR below
+# embeds credential-bearing service payloads (p7_radarr_dc.json carries the
+# qBt WebUI password; p7_bz_settings.json carries the Bazarr API key and the
+# OpenSubtitles password), so it must never land in a shared,
+# world-traversable temp dir. OUTDIR is now a private mktemp -d dir (0700 by
+# construction; umask 077 keeps every file inside it 600) that the EXIT trap
+# removes. The old fixed /tmp/opencode path is gone on purpose.
+umask 077
+OUTDIR="$(mktemp -d /run/systembuild-diag.XXXXXX 2>/dev/null || true)"
+[ -n "$OUTDIR" ] || OUTDIR="$(mktemp -d /tmp/systembuild-diag.XXXXXX 2>/dev/null || true)"
+if [ -z "$OUTDIR" ]; then
+    echo "ERROR: mktemp -d failed — refusing to write probe output into any shared dir" >&2
+    exit 1
+fi
+trap 'rm -rf "$OUTDIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 DEB_KEY=/etc/media-vm/deploy_ed25519
 DEB_KH=/etc/media-vm/deploy_known_hosts
@@ -68,10 +83,35 @@ LITELLM_ENV=/etc/litellm/litellm.env
 MEDIA_ASSISTANT_ENV=/opt/media-assistant/.env
 VPN_ENV_HOST=/etc/media-vm/vpn.env
 QBT_PW=/etc/media-vm/qbt_webui_password
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
-VM_USER=USERNAME
-VM_IP=VM_IP
-LAN_IP=HOST_LAN_IP
+
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
+# VM_USER / VM_IP / LAN_IP come from site.env (identifiers redacted — M2 batch B).
+VM_USER="$SITE_USER"
 DISC_UNIT=/etc/systemd/system/jellyfin-discovery.service
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -135,12 +175,25 @@ env_lint() {
     return "$bad"
 }
 
-# get_var FILE KEY — read one env value (used only in curl headers / probes)
+# get_var FILE KEY — read one env value (used only in stdin curl configs /
+# probes, never in argv — audit M3)
 get_var() {
     awk -F= -v k="$2" '
         $0 !~ /^[[:space:]]*#/ && $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
             sub(/^[^=]*=/, ""); print
         }' "$1" 2>/dev/null | tail -n1
+}
+
+scurl() {  # scurl <secret-header> [curl args...] — header never in argv
+    # audit M3 (2026-12-04): a secret must not ride curl's argv —
+    # /proc/*/cmdline is world-readable, so `ps` showed the Radarr/Bazarr API
+    # keys and the LiteLLM/Hermes bearer tokens to every local user. The
+    # secret header is fed to curl as a `-K -` config on a pipe, so the
+    # exec'd argv holds only the flags and the URL. Values come from get_var
+    # on .env files this repo writes (never a double quote); a stray quote
+    # would break the config line and fail the probe — fail closed, no leak.
+    local hdr="$1"; shift
+    printf 'header = "%s"\n' "$hdr" | curl -K - "$@"
 }
 
 # credentials gate for gluetun/qbittorrent (same test as phase5 diag S4)
@@ -240,7 +293,7 @@ echo "   = libvirt dnsmasq — pre-existing system listeners, inventoried NOT po
 
 # (1) SSH shape of record (phase 0/1)
 L22="$(printf '%s\n' "$T_ALL" | grep -E ':22$' | sort -u | tr '\n' ' ')"
-[ "$L22" = "127.0.0.1:22 HOST_LAN_IP:22 " ] \
+[ "$L22" = "127.0.0.1:22 ${LAN_IP}:22 " ] \
     && pass "SSH listeners exactly 127.0.0.1:22 + $LAN_IP:22" \
     || fail "SSH listener set changed: '$L22'"
 
@@ -316,19 +369,22 @@ case "$UFW_DEF" in
     *)                           fail "ufw default incoming policy changed" ;;
 esac
 UFWS="$(ufw status 2>/dev/null)"
-UFW_ROW_8096='^8096/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
-UFW_ROW_7359='^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
-UFW_ROW_8443='^8443/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+192\.168\.1\.0/24'
+# LAN_SUBNET arrives with dots; escape them so the row EREs stay exact
+# (same idiom the S2 checks use for ${LAN_IP}).
+LAN_SUBNET_RE="${LAN_SUBNET//./\\.}"
+UFW_ROW_8096="^8096/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
+UFW_ROW_7359="^7359/udp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
+UFW_ROW_8443="^8443/tcp( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+${LAN_SUBNET_RE}"
 UFW_ANY_ROW='^(8096/tcp|7359/udp|8443/tcp)( \(v6\))?( on [^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)( IN)?[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)'
 printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_8096" \
-    && pass "ufw allows 8096/tcp from 192.168.1.0/24 only (exact row)" \
-    || fail "ufw has no '8096/tcp ... ALLOW 192.168.1.0/24' row"
+    && pass "ufw allows 8096/tcp from $LAN_SUBNET only (exact row)" \
+    || fail "ufw has no '8096/tcp ... ALLOW $LAN_SUBNET' row"
 printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_7359" \
-    && pass "ufw allows 7359/udp from 192.168.1.0/24 only (exact row)" \
-    || fail "ufw has no '7359/udp ... ALLOW 192.168.1.0/24' row"
+    && pass "ufw allows 7359/udp from $LAN_SUBNET only (exact row)" \
+    || fail "ufw has no '7359/udp ... ALLOW $LAN_SUBNET' row"
 printf '%s\n' "$UFWS" | grep -qE "$UFW_ROW_8443" \
-    && pass "ufw allows 8443/tcp from 192.168.1.0/24 only (exact row)" \
-    || fail "ufw has no '8443/tcp ... ALLOW 192.168.1.0/24' row"
+    && pass "ufw allows 8443/tcp from $LAN_SUBNET only (exact row)" \
+    || fail "ufw has no '8443/tcp ... ALLOW $LAN_SUBNET' row"
 printf '%s\n' "$UFWS" | grep -qE "$UFW_ANY_ROW" \
     && fail "wildcard-source 8096/7359/8443 allow present (must be LAN-subnet only)" \
     || pass "no wildcard-source 8096/7359/8443 allow"
@@ -431,7 +487,7 @@ else
 fi
 
 # =============================================================================
-# S5 — AI stack chain (loopback; secrets only in curl headers)
+# S5 — AI stack chain (loopback; secrets via scurl stdin configs, never argv)
 # =============================================================================
 echo
 echo "--- S5: AI stack chain (Hermes -> LiteLLM -> allowlist) ---"
@@ -463,8 +519,8 @@ else
     # Hermes is a GATEWAY: its /v1/models legitimately advertises its own
     # gateway model ('hermes-agent'), NOT the LiteLLM 3-model allowlist.
     # So here we only require that the real key is served a model list.
-    code=$(curl -s -m 10 -o "$OUTDIR/p7_models.json" -w '%{http_code}' \
-        -H "Authorization: Bearer $ASKEY" http://127.0.0.1:8642/v1/models 2>/dev/null || true)
+    code=$(scurl "Authorization: Bearer $ASKEY" -s -m 10 -o "$OUTDIR/p7_models.json" \
+        -w '%{http_code}' http://127.0.0.1:8642/v1/models 2>/dev/null || true)
     if [ "$code" = "200" ]; then
         pass "Hermes /v1/models with the real key -> 200 (gateway model list served)"
     else
@@ -478,8 +534,8 @@ fi
 if [ -z "$LMKEY" ]; then
     note "LITELLM_MASTER_KEY not present in $LITELLM_ENV — LiteLLM allowlist checks skipped (phase 3 must be live)"
 else
-    code=$(curl -s -m 10 -o "$OUTDIR/p7_litellm_models.json" -w '%{http_code}' \
-        -H "Authorization: Bearer $LMKEY" http://127.0.0.1:4000/v1/models 2>/dev/null || true)
+    code=$(scurl "Authorization: Bearer $LMKEY" -s -m 10 -o "$OUTDIR/p7_litellm_models.json" \
+        -w '%{http_code}' http://127.0.0.1:4000/v1/models 2>/dev/null || true)
     if [ "$code" != "200" ]; then
         fail "LiteLLM /v1/models with the master key -> HTTP $code"
     else
@@ -501,8 +557,8 @@ PY
         fi
     fi
 
-    code=$(curl -s -m 30 -o "$OUTDIR/p7_forbidden.json" -w '%{http_code}' \
-        -H "Content-Type: application/json" -H "Authorization: Bearer $LMKEY" \
+    code=$(scurl "Authorization: Bearer $LMKEY" -s -m 30 -o "$OUTDIR/p7_forbidden.json" \
+        -w '%{http_code}' -H 'Content-Type: application/json' \
         -d '{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"max_tokens":5}' \
         http://127.0.0.1:4000/v1/chat/completions 2>/dev/null || true)
     case "$code" in
@@ -558,13 +614,13 @@ case "$CADDY_CODE" in
     *)           fail "https://$LAN_IP:8443 -> HTTP ${CADDY_CODE:-<none>} (want 200/302/307)" ;;
 esac
 
-# Radarr API checks (key read from .env, used in headers only)
+# Radarr API checks (key read from .env, fed via stdin config — never argv)
 RKEY="$(get_var "$MEDIA_ASSISTANT_ENV" RADARR_API_KEY)"
 RURL="$(get_var "$MEDIA_ASSISTANT_ENV" RADARR_URL)"
 BKEY="$(get_var "$MEDIA_ASSISTANT_ENV" BAZARR_API_KEY)"
 BURL="$(get_var "$MEDIA_ASSISTANT_ENV" BAZARR_URL)"
 if [ -n "$RKEY" ] && [ -n "$RURL" ]; then
-    code=$(curl -s -m 15 -o "$OUTDIR/p7_radarr_dc.json" -w '%{http_code}' -H "X-Api-Key: $RKEY" "$RURL/api/v3/downloadclient" 2>/dev/null || true)
+    code=$(scurl "X-Api-Key: $RKEY" -s -m 15 -o "$OUTDIR/p7_radarr_dc.json" -w '%{http_code}' "$RURL/api/v3/downloadclient" 2>/dev/null || true)
     if [ "$code" != "200" ]; then
         fail "Radarr /api/v3/downloadclient -> HTTP $code (key or URL wrong?)"
     else
@@ -599,7 +655,7 @@ PY
             esac
         fi
     fi
-    code=$(curl -s -m 15 -o "$OUTDIR/p7_radarr_cf.json" -w '%{http_code}' -H "X-Api-Key: $RKEY" "$RURL/api/v3/customformat" 2>/dev/null || true)
+    code=$(scurl "X-Api-Key: $RKEY" -s -m 15 -o "$OUTDIR/p7_radarr_cf.json" -w '%{http_code}' "$RURL/api/v3/customformat" 2>/dev/null || true)
     if [ "$code" != "200" ]; then
         fail "Radarr /api/v3/customformat -> HTTP $code"
     else
@@ -633,7 +689,7 @@ PY
     # original-language audio, let Bazarr supply the Spanish subtitles).
     # "Any" (-1) is also wrong: it stops the language check entirely and lets
     # a dub win.
-    code=$(curl -s -m 15 -o "$OUTDIR/p7_radarr_profiles.json" -w '%{http_code}' -H "X-Api-Key: $RKEY" "$RURL/api/v3/qualityprofile" 2>/dev/null || true)
+    code=$(scurl "X-Api-Key: $RKEY" -s -m 15 -o "$OUTDIR/p7_radarr_profiles.json" -w '%{http_code}' "$RURL/api/v3/qualityprofile" 2>/dev/null || true)
     if [ "$code" != "200" ]; then
         fail "Radarr /api/v3/qualityprofile -> HTTP $code"
     else
@@ -687,7 +743,7 @@ else
     note "Bazarr image pin check skipped (SSH down)"
 fi
 if [ -n "$BKEY" ] && [ -n "$BURL" ]; then
-    code=$(curl -s -m 15 -o "$OUTDIR/p7_bz_settings.json" -w '%{http_code}' -H "X-API-KEY: $BKEY" "$BURL/api/system/settings" 2>/dev/null || true)
+    code=$(scurl "X-API-KEY: $BKEY" -s -m 15 -o "$OUTDIR/p7_bz_settings.json" -w '%{http_code}' "$BURL/api/system/settings" 2>/dev/null || true)
     if [ "$code" != "200" ]; then
         fail "Bazarr /api/system/settings -> HTTP $code (key or URL wrong?)"
     else
@@ -702,7 +758,7 @@ except Exception:
             && pass "Bazarr parse_embedded_audio_track=true (fix 85: audio judged from the FILE)" \
             || fail "Bazarr parse_embedded_audio_track='$FLAG' (want true — fix 85)"
     fi
-    code=$(curl -s -m 15 -o "$OUTDIR/p7_bz_profiles.json" -w '%{http_code}' -H "X-API-KEY: $BKEY" "$BURL/api/system/languages/profiles" 2>/dev/null || true)
+    code=$(scurl "X-API-KEY: $BKEY" -s -m 15 -o "$OUTDIR/p7_bz_profiles.json" -w '%{http_code}' "$BURL/api/system/languages/profiles" 2>/dev/null || true)
     if [ "$code" != "200" ]; then
         fail "Bazarr /api/system/languages/profiles -> HTTP $code"
     else
@@ -1191,7 +1247,7 @@ else
     # the greps MUST run with $SRC_DIR as cwd: git ls-files prints paths
     # relative to the repo root, so a grep from elsewhere would silently miss
     # every file and report a false "clean".
-    # NOTE: root runs this script but the repo is owned by USERNAME, so git
+    # NOTE: root runs this script but the repo is owned by ${SITE_USER}, so git
     # would abort with 'fatal: detected dubious ownership' — every git call
     # therefore carries -c safe.directory=<repo>.
     if git -c "safe.directory=$SRC_DIR" -C "$SRC_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

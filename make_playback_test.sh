@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Creates a 2-minute, direct-play-friendly test item inside the Jellyfin library.
-# Run as root on HOSTNAME:   bash make_playback_test.sh
+# Run as root on ${HOST_NAME} (from site.env):   bash make_playback_test.sh
 #
 # Why: the first imported film is a 43 GB remux with 11 audio tracks and 36
 # subtitle tracks. Playing it forces a transcode (fMP4 HLS) before the first
@@ -14,13 +14,26 @@
 
 set -uo pipefail
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file. This script writes into the
+# VM's media library, so it fails closed when neither source provides them.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+: "${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}"
+: "${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}"
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root (the VM deploy key is root-only): sudo bash $0" >&2
     exit 1
 fi
 
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/media-vm/known_hosts)
-VM=USERNAME@VM_IP
+VM="${SITE_USER}@${VM_IP}"
 SRC="/data/media/movies/Project Hail Mary (2026)/Project Hail Mary (2026) Remux-1080p.mkv"
 DIR="/data/media/movies/Playback Test (2026)"
 DST="$DIR/Playback Test (2026).mp4"
@@ -37,16 +50,21 @@ ssh "${K[@]}" "$VM" "sudo chown 1001:1001 \"$DST\" && ls -l \"$DST\"" || exit 1
 echo "[3/3] waiting 25s for the real-time library monitor, then checking the item DB"
 sleep 25
 ssh "${K[@]}" "$VM" 'sudo bash -s' <<'REMOTE'
-rm -rf /tmp/dbchk && mkdir -p /tmp/dbchk
-cp /data/config/jellyfin/data/library.db* /tmp/dbchk/ 2>/dev/null || true
-chmod -R a+r /tmp/dbchk
-python3 - <<'PY'
-import sqlite3
-c = sqlite3.connect('/tmp/dbchk/library.db')
+# Private, unique scratch dir (mktemp -d) instead of the fixed /tmp/dbchk,
+# and a trap so the DB copies never survive the check.
+tmpdir=$(mktemp -d /tmp/dbchk.XXXXXX) || exit 1
+trap 'rm -rf "$tmpdir"' EXIT INT TERM
+cp /data/config/jellyfin/data/library.db* "$tmpdir"/ 2>/dev/null || true
+# No chmod a+r: the python below runs as root in this same session, so the
+# private 0700 mktemp dir is enough and nothing is exposed to other users.
+DB="$tmpdir/library.db" python3 - <<'PY'
+import os, sqlite3
+c = sqlite3.connect(os.environ["DB"])
 rows = list(c.execute("select Name,Path from TypedBaseItems where Path like '%Playback Test%'"))
 print("item rows:", len(rows))
 for n, p in rows:
     print("  NAME:", repr(n))
+c.close()
 PY
 REMOTE
 

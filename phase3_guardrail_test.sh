@@ -159,6 +159,19 @@ chk(not wild and not alias and not infer,
     "G11 no wildcard/passthrough/alias model routes",
     "wild=%s alias=%s infer=%s" % (wild, alias, infer))
 
+# G12 — LiteLLM install is pinned to an exact version (PIN_LITELLM in the
+# apply script; the pip install uses it and the unpinned spec is gone)
+pin_ok = None
+if os.path.exists(apply_path):
+    with open(apply_path) as f:
+        pin_raw = f.read()
+    pin_ok = (bool(re.search(r'^PIN_LITELLM="litellm\[proxy\]==\d+\.\d+\.\d+"', pin_raw, re.M))
+              and "install --no-cache-dir --quiet \"$PIN_LITELLM\"" in pin_raw
+              and "install --no-cache-dir --quiet 'litellm[proxy]'" not in pin_raw)
+chk(pin_ok is not False,
+    "G12 LiteLLM install is pinned (PIN_LITELLM exact version used by pip install)",
+    "apply-script=%s" % (pin_ok if pin_ok is not None else "not-found(skipped)"))
+
 print("SUMMARY %d" % fails)
 PYEOF
 )"; then
@@ -284,6 +297,17 @@ else
     else
         pass "G11 no wildcard/passthrough/alias model routes"
     fi
+    # G12 — LiteLLM install is pinned to an exact version
+    pin_ok=1
+    grep -Eq '^PIN_LITELLM="litellm\[proxy\]==[0-9]+\.[0-9]+\.[0-9]+"' "$APPLY" || pin_ok=0
+    grep -Fq 'install --no-cache-dir --quiet "$PIN_LITELLM"' "$APPLY" || pin_ok=0
+    grep -Fq "install --no-cache-dir --quiet 'litellm\[proxy\]'" "$APPLY" && pin_ok=0
+    if [ "$pin_ok" -eq 1 ]; then
+        pass "G12 LiteLLM install is pinned (PIN_LITELLM exact version used by pip install)"
+    else
+        fail "G12 LiteLLM install not pinned (missing PIN_LITELLM constant or unpinned pip install)"
+    fi
+
 fi
 
 # ----------------------------------------------------------------------

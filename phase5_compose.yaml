@@ -1,11 +1,26 @@
 # =============================================================================
-# SystemBuild Phase 5 — media-vm Docker Compose spec (host: HOSTNAME)
+# SystemBuild Phase 5 — media-vm Docker Compose spec
+# (host: ${HOST_NAME}, from /etc/systembuild/site.env — M2 batch B2)
 # =============================================================================
 # Canonical, reviewable source (do NOT hand-edit the installed copy — edit
 # this, then re-run phase5_apply.sh, which pushes it verbatim into the VM):
-#   /home/USERNAME/Documents/SystemBuild/phase5_compose.yaml
+#   ${SITE_HOME}/Documents/SystemBuild/phase5_compose.yaml
 # Installed to (inside media-vm):
 #   /opt/media-stack/docker-compose.yml
+#
+# COMPOSE INTERPOLATION (M2 batch B2 — site identifiers redacted from git):
+#   Every published port below is bound to "${VM_IP}" and the Jellyfin
+#   discovery URL to "${LAN_IP}". These are compose variables, NOT shell
+#   text: they are interpolated when `docker compose` runs INSIDE media-vm.
+#   phase5_apply.sh therefore writes /opt/media-stack/.env (root 0600) next
+#   to docker-compose.yml with VM_IP / LAN_IP / LAN_SUBNET, which both
+#   `docker compose` (v2) and `docker-compose` (v1) read automatically from
+#   the project directory. Do NOT run docker compose on this file without
+#   those values defined: an unset variable interpolates to EMPTY and would
+#   publish ports on 0.0.0.0/[::] — the wildcard binding this file exists to
+#   prevent. The parent's exports (phase5_apply.sh, after it sources
+#   /etc/systembuild/site.env) cover any host-side `docker compose config`
+#   dry check; the VM-side .env is the source of truth for the live stack.
 #
 # SECRETS: NONE in this file. Every VPN credential comes from
 #   /opt/media-stack/vpn.env (600, inside media-vm; on the host it lives at
@@ -40,18 +55,18 @@
 #      isolation mechanism itself.
 #
 # LAN EXPOSURE (audit decision; amended by fix 52 / Step 8, fix 57): Jellyfin
-#   faces the LAN via the host's systemd-socket-proxyd unit (HOST_LAN_IP:8096
-#   -> VM_IP:8096) plus a socat UDP 7359 discovery relay on the same
+#   faces the LAN via the host's systemd-socket-proxyd unit (${LAN_IP}:8096
+#   -> ${VM_IP}:8096) plus a socat UDP 7359 discovery relay on the same
 #   LAN IP. fix 57 — the relay only reaches Jellyfin because the stack also
 #   publishes 7359/udp on the VM IP; before that the relay forwarded into a
 #   closed port and no LAN client could auto-discover the server. fix 52 adds
 #   the FAMILY REQUESTS UI: host Caddy terminates TLS
-#   on HOST_LAN_IP:8443 (internal CA "Family Media CA", LAN-subnet-only ufw
-#   row) and reverse-proxies to Jellyseerr at VM_IP:5055. Every other
-#   port below is bound to VM_IP (the VM's libvirt-side address) —
+#   on ${LAN_IP}:8443 (internal CA "Family Media CA", LAN-subnet-only ufw
+#   row) and reverse-proxies to Jellyseerr at ${VM_IP}:5055. Every other
+#   port below is bound to ${VM_IP} (the VM's libvirt-side address) —
 #   never 0.0.0.0 and never [::] — so the *arr/qBt admin UIs stay VM/host-only.
 #   NOTE: until the first admin account is created in Jellyfin's setup wizard,
-#   ANY LAN device can claim the server at HOST_LAN_IP:8096 — complete the
+#   ANY LAN device can claim the server at ${LAN_IP}:8096 — complete the
 #   wizard immediately after first apply.
 #
 # STORAGE (hardlink layout, identical paths inside every container):
@@ -60,12 +75,16 @@
 #   radarr/lidarr/sonarr mount the whole /data so download->import hardlinks
 #   are atomic (same fs, same path strings).
 #   fix 37 — PUID/PGID 1001 is a NUMERIC stack uid with NO passwd entry and NO
-#   sudo inside media-vm. USERNAME (uid 1000) is administration/login ONLY, so
+#   sudo inside media-vm. ${SITE_USER} (uid 1000) is administration/login ONLY, so
 #   code execution as the stack uid is not one sudo away from root in the VM.
 #   fix 43 — on the HOST, uid 1001 is the unrelated 'hermes' account (phase 4);
 #   the raw media LV is never mounted on the host, so the namespaces stay apart.
 #
 # IMAGE PINS (supply-chain discipline; NO :latest anywhere):
+#   All nine images are pinned BY DIGEST (@sha256:...). The digest is the
+#   immutable pin of record — a tag can be re-pointed upstream at any time,
+#   a digest cannot. The human-readable tag of record is retained only as an
+#   adjacent comment on the image line (tag is documentation, digest is pin).
 #   gluetun v3.40.0 | qbittorrent 5.0.4 | prowlarr 1.32.2 | radarr 5.20.2
 #   lidarr 2.9.6 | sonarr 4.0.11 | bazarr 1.5.6 | jellyfin 12.4 (official)
 #   jellyseerr 2.1.0
@@ -83,7 +102,7 @@ name: media-stack
 services:
   # ------------------------------------------------------------------ vpn ----
   gluetun:
-    image: qmcgaw/gluetun:v3.40.0
+    image: qmcgaw/gluetun@sha256:2b42bfa046757145a5155acece417b65b4443c8033fb88661a8e9dcf7fda5a00   # tag of record: qmcgaw/gluetun:v3.40.0
     container_name: gluetun
     restart: unless-stopped
     profiles: ["vpn"]
@@ -107,12 +126,12 @@ services:
     ports:
       # qBittorrent WebUI. Published ONLY on the VM's libvirt address — never
       # reachable from the LAN (libvirt NAT stops everything not on virbr0).
-      - "VM_IP:8080:8080/tcp"
+      - "${VM_IP}:8080:8080/tcp"
     volumes:
       - /data/config/gluetun:/gluetun
 
   qbittorrent:
-    image: lscr.io/linuxserver/qbittorrent:5.0.4
+    image: lscr.io/linuxserver/qbittorrent@sha256:46f4e80af074fa2ffc0214fe0b7d59384748cfb34685892a53b7a3c87407a333   # tag of record: lscr.io/linuxserver/qbittorrent:5.0.4
     container_name: qbittorrent
     restart: unless-stopped
     profiles: ["vpn"]
@@ -136,7 +155,7 @@ services:
 
   # ------------------------------------------------------------- clearnet ----
   prowlarr:
-    image: lscr.io/linuxserver/prowlarr:1.32.2
+    image: lscr.io/linuxserver/prowlarr@sha256:d8abff6588666b96672eaf812cc3eae1fe59e28de806bb88162433eba339d42c   # tag of record: lscr.io/linuxserver/prowlarr:1.32.2
     container_name: prowlarr
     restart: unless-stopped
     environment:
@@ -144,12 +163,12 @@ services:
       - PGID=1001
       - TZ=Etc/UTC
     ports:
-      - "VM_IP:9696:9696/tcp"
+      - "${VM_IP}:9696:9696/tcp"
     volumes:
       - /data/config/prowlarr:/config
 
   radarr:
-    image: lscr.io/linuxserver/radarr:5.20.2
+    image: lscr.io/linuxserver/radarr@sha256:de82a83c39316ef10024a17e6d0f5238bc27347b39ce4508a633604b4f48302d   # tag of record: lscr.io/linuxserver/radarr:5.20.2
     container_name: radarr
     restart: unless-stopped
     depends_on:
@@ -159,14 +178,14 @@ services:
       - PGID=1001
       - TZ=Etc/UTC
     ports:
-      - "VM_IP:7878:7878/tcp"
+      - "${VM_IP}:7878:7878/tcp"
     volumes:
       - /data/config/radarr:/config
       # whole /data mounted: atomic hardlink import torrent->media
       - /data:/data
 
   lidarr:
-    image: lscr.io/linuxserver/lidarr:2.9.6
+    image: lscr.io/linuxserver/lidarr@sha256:fe7a71b2f58dd3585eda02d5cc3eb79b20304c58a676a2bd57e7713be19a3627   # tag of record: lscr.io/linuxserver/lidarr:2.9.6
     container_name: lidarr
     restart: unless-stopped
     depends_on:
@@ -176,13 +195,13 @@ services:
       - PGID=1001
       - TZ=Etc/UTC
     ports:
-      - "VM_IP:8686:8686/tcp"
+      - "${VM_IP}:8686:8686/tcp"
     volumes:
       - /data/config/lidarr:/config
       - /data:/data
 
   sonarr:
-    image: lscr.io/linuxserver/sonarr:4.0.11
+    image: lscr.io/linuxserver/sonarr@sha256:6221d75e172247220c320bb340ce0ff96a09339216de52b8d861424bfc501cef   # tag of record: lscr.io/linuxserver/sonarr:4.0.11
     container_name: sonarr
     restart: unless-stopped
     depends_on:
@@ -192,7 +211,7 @@ services:
       - PGID=1001
       - TZ=Etc/UTC
     ports:
-      - "VM_IP:8989:8989/tcp"
+      - "${VM_IP}:8989:8989/tcp"
     volumes:
       - /data/config/sonarr:/config
       # CRITICAL (fix 52): mount the WHOLE /data — never /data/torrents and
@@ -207,7 +226,7 @@ services:
     # not a credential/quota problem (OSC developer, bazarr issue #2121). Without
     # this the only subtitle provider that matters for es-LA is permanently
     # throttled and Bazarr looks "configured but silent".
-    image: lscr.io/linuxserver/bazarr:1.5.6
+    image: lscr.io/linuxserver/bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a   # tag of record: lscr.io/linuxserver/bazarr:1.5.6
     container_name: bazarr
     restart: unless-stopped
     depends_on:
@@ -217,7 +236,7 @@ services:
       - PGID=1001
       - TZ=Etc/UTC
     ports:
-      - "VM_IP:6767:6767/tcp"
+      - "${VM_IP}:6767:6767/tcp"
     volumes:
       - /data/config/bazarr:/config
       # identical path mapping to radarr so external .srt subtitles land
@@ -231,7 +250,7 @@ services:
     # server + 12.z client fails every play request before PlaybackInfo. The
     # 12.0 upgrade changes the DB irreversibly, so phase5_apply.sh takes a
     # config tarball and steps 10.10.x -> 10.10.7 -> 12.4 (upstream guidance).
-    image: jellyfin/jellyfin:12.4
+    image: jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771   # tag of record: jellyfin/jellyfin:12.4
     container_name: jellyfin
     restart: unless-stopped
     depends_on:
@@ -245,27 +264,27 @@ services:
       - PGID=1001
       # fix 20 — advertise the LAN-facing URL in SSDP/discovery responses.
       # The host's 7359/udp socat relay forwards discovery beats, but without
-      # this the response advertises VM_IP (VM-internal, unreachable
+      # this the response advertises ${VM_IP} (VM-internal, unreachable
       # by LAN clients). The official jellyfin image maps JELLYFIN_* env vars
       # into the network config.
-      - JELLYFIN_PublishedServerUrl=http://HOST_LAN_IP:8096
+      - JELLYFIN_PublishedServerUrl=http://${LAN_IP}:8096
     ports:
       # the ONLY service the LAN will see, via the host's socket-proxyd relay
-      - "VM_IP:8096:8096/tcp"
+      - "${VM_IP}:8096:8096/tcp"
       # fix 57 — Jellyfin's UDP discovery responder (7359/udp) must be
       # published on the VM side, otherwise the host's socat relay forwards LAN
       # broadcast probes into a CLOSED port (observed: ICMP port-unreachable on
-      # VM_IP:7359, so no TV ever auto-discovered the server).
+      # ${VM_IP}:7359, so no TV ever auto-discovered the server).
       # Bound to the VM IP only; the LAN reaches it exclusively through the
-      # host relay on HOST_LAN_IP:7359 (ufw + systemd IPAddressAllow).
-      - "VM_IP:7359:7359/udp"
+      # host relay on ${LAN_IP}:7359 (ufw + systemd IPAddressAllow).
+      - "${VM_IP}:7359:7359/udp"
     volumes:
       - /data/config/jellyfin:/config
       - /data/config/jellyfin-cache:/cache
       - /data/media:/data/media
 
   jellyseerr:
-    image: fallenbagel/jellyseerr:2.1.0
+    image: fallenbagel/jellyseerr@sha256:af5563771964282e5bfb6a4f30b05c75c8d30661a920f0399086f575217d0573   # tag of record: fallenbagel/jellyseerr:2.1.0
     container_name: jellyseerr
     restart: unless-stopped
     # fix 52 — CRITICAL: fallenbagel/jellyseerr is an Alpine Node image without
@@ -279,8 +298,8 @@ services:
       - PGID=1001
       - TZ=Etc/UTC
     ports:
-      # VM-only: the host Caddy TLS terminator on HOST_LAN_IP:8443 reaches
+      # VM-only: the host Caddy TLS terminator on ${LAN_IP}:8443 reaches
       # this address; the LAN never talks to 5055 directly.
-      - "VM_IP:5055:5055/tcp"
+      - "${VM_IP}:5055:5055/tcp"
     volumes:
       - /data/config/jellyseerr:/app/config

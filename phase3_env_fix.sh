@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
 # Phase 3 hotfix — repair line-shape poisoning in /etc/litellm/litellm.env
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, ONE-SHOT, IDEMPOTENT.  Run with:
 #
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase3_env_fix.sh
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase3_env_fix.sh
 #
 # WHY THIS EXISTS (live debugging, 2026-11-07):
 #   The Phase 2 skeleton lines carried TRAILING comments, e.g.
@@ -31,7 +31,7 @@
 #     can never truncate the env file, then re-asserts 600 litellm:litellm;
 #   * NEVER echoes values — only masked per-line reports: line number, var
 #     name, old len -> new len, and flags removed. Output is tee'd to
-#     phase3_env_fix.out (best-effort USERNAME:USERNAME 644, no values in it).
+#     phase3_env_fix.out (best-effort ${SITE_USER}:${SITE_USER} 644, no values in it).
 #
 # This script does NOT: touch any other file, restart/enable any service,
 # install packages, contact the network, or add privileges of any kind.
@@ -39,8 +39,33 @@
 
 set -euo pipefail
 
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
 ENVF=/etc/litellm/litellm.env
-LOG=/home/USERNAME/Documents/SystemBuild/phase3_env_fix.out
+LOG="${SITE_HOME}/Documents/SystemBuild/phase3_env_fix.out"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: phase3_env_fix.sh must be run as root (e.g. 'sudo bash $0')." >&2
@@ -206,14 +231,14 @@ echo "=============================================================="
 echo "=== Phase 3 env fix complete ==="
 echo "=============================================================="
 echo " Next steps:"
-echo "   1. sudo bash /home/USERNAME/Documents/SystemBuild/phase3_apply.sh"
+echo "   1. sudo bash ${SITE_HOME}/Documents/SystemBuild/phase3_apply.sh"
 echo "      (re-installs config.yaml + restarts litellm so it all applies)"
 echo "   2. Re-run the live smoke test against http://127.0.0.1:4000/v1"
 echo "      (e.g. LIVE_PROXY=1 LITELLM_MASTER_KEY=<key> bash phase3_guardrail_test.sh)"
 
-# Best-effort: make the conventional log readable by the agent (USERNAME).
+# Best-effort: make the conventional log readable by the agent (${SITE_USER}).
 if [ -f "$LOG" ]; then
-    chown USERNAME:USERNAME "$LOG" 2>/dev/null || true
+    chown "${SITE_USER}:${SITE_USER}" "$LOG" 2>/dev/null || true
     chmod 644 "$LOG" 2>/dev/null || true
 fi
 exit 0

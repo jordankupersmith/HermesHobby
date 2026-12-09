@@ -68,6 +68,17 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     exit 0
 fi
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers — BASE/SSH_TARGET/SSH_KEY) win over the file.
+# The VM harvest hop fails closed when neither source provides VM_IP/SITE_USER.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root: sudo bash $0" >&2
     exit 1
@@ -75,10 +86,12 @@ fi
 
 ENVF="${ENVF:-/opt/media-assistant/.env}"
 KEY="$(grep -m1 '^PROWLARR_API_KEY=' "$ENVF" 2>/dev/null | cut -d= -f2-)"
-BASE="${BASE:-http://VM_IP:9696}"
+BASE="${BASE:-http://${VM_IP:-127.0.0.1}:9696}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/phase5}"
 SSH_KEY="${SSH_KEY:-/etc/media-vm/deploy_ed25519}"
-SSH_TARGET="${SSH_TARGET:-jordan@VM_IP}"
+# SSH_TARGET defaults to ${SITE_USER}@${VM_IP} (site.env / M2 batch B2); the
+# lazy default below is only evaluated when the caller did not set it.
+SSH_TARGET="${SSH_TARGET:-${SITE_USER:?FATAL: site config not found (${SITE_ENV:-/etc/systembuild/site.env}) and SITE_USER not exported — run phase8_site_env.sh as root}@${VM_IP:?FATAL: site config not found (${SITE_ENV:-/etc/systembuild/site.env}) and VM_IP not exported — run phase8_site_env.sh as root}}"
 
 if [ -z "${KEY:-}" ]; then
     # Read-only harvest from the VM config: copy to a 0600 /tmp file, parse the

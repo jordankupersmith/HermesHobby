@@ -9,7 +9,8 @@
 import json, os, re, subprocess, sys, tempfile, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-SRC = "/home/USERNAME/Documents/SystemBuild/bazarr_policy.sh"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                   "..", "bazarr_policy.sh")
 KEY = "testkey"
 
 def extract():

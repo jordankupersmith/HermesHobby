@@ -81,11 +81,24 @@ done
 [ -n "$TITLE" ] || { usage >&2; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo bash $0" >&2; exit 1; }
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers — RD_BASE/QB_BASE/VM_SSH_TARGET) win over the
+# file. The stack-touching ssh hop fails closed when neither source provides
+# VM_IP/SITE_USER; the HTTP bases keep their explicit-override defaults.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+
 TITLE="$TITLE" MOVIE_ID="$MOVIE_ID" APPLY="$APPLY" YES="$YES" \
 FILE_ONLY="$FILE_ONLY" PLAN_FP="$PLAN_FP" SCRIPT_DIR="$SCRIPT_DIR" \
 ENVF="${ENVF:-/opt/media-assistant/.env}" \
-RD_BASE="${RD_BASE:-http://VM_IP:7878}" \
-QB_BASE="${QB_BASE:-http://VM_IP:8080}" \
+RD_BASE="${RD_BASE:-http://${VM_IP:-127.0.0.1}:7878}" \
+QB_BASE="${QB_BASE:-http://${VM_IP:-127.0.0.1}:8080}" \
+VM_SSH_TARGET="${VM_SSH_TARGET:-${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}@${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}}" \
 QBPWF="${QBPWF:-/etc/media-vm/qbt_webui_password}" \
 MEDIA_ASSISTANT_DB="${MEDIA_ASSISTANT_DB:-/var/lib/media-assistant/requests.db}" \
 QBT_ADMIN="${QBT_ADMIN:-$SCRIPT_DIR/qbt_admin.sh}" \
@@ -290,7 +303,7 @@ class QbtClient:
         # memory, never logged, and never placed in subprocess argv.
         cmd = ["ssh", "-i", "/etc/media-vm/deploy_ed25519", "-o", "IdentitiesOnly=yes",
                "-o", "UserKnownHostsFile=/etc/media-vm/known_hosts",
-               "-o", "ConnectTimeout=15", "USERNAME@VM_IP",
+               "-o", "ConnectTimeout=15", os.environ["VM_SSH_TARGET"],
                "sudo docker logs qbittorrent 2>&1 | grep -i 'temporary password' | tail -1"]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=25)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Phase 7 — End-to-End Integration Verification & Split-Host Migration Audit
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, IDEMPOTENT, ADDITIVE. Run the CANONICAL ROOT-OWNED copy with:
 #
@@ -10,11 +10,11 @@
 # Phase 7 makes NO system changes. It is the integration layer that proves the
 # Phase 1–6 states of record still hold, end to end, and audits readiness for
 # the split-host migration (a second LAN server taking over the media stack
-# while HOSTNAME keeps Hermes only). Everything is read-only except this log.
+# while this host keeps Hermes only). Everything is read-only except this log.
 #
 # All verification output is tee'd to:
-#   /home/USERNAME/Documents/SystemBuild/phase7.out
-# (best-effort chowned USERNAME:USERNAME 640 at the end so the agent can read it).
+#   ${SITE_HOME}/Documents/SystemBuild/phase7.out
+# (best-effort chowned ${SITE_USER}:${SITE_USER} 640 at the end so the agent can read it).
 # The file is gitignored (*.out) — it is a transcript, never published unread.
 #
 # Verifications (V1–V10):
@@ -22,11 +22,11 @@
 #       root-owned, non-writable-by-group/other, and byte-match (cmp -s) the
 #       working tree
 #   V2  Phase 1–2 host baseline: litellm/hermes/mediabot exist with no
-#       privileged groups; /home/USERNAME 750; the four env files (/etc/litellm/
+#       privileged groups; ${SITE_HOME} 750; the four env files (/etc/litellm/
 #       litellm.env, /etc/hermes/hermes.env, /opt/media-assistant/.env,
 #       /etc/media-vm/vpn.env) are mode 600 with clean line-shape
 #   V3  host systemd units enabled + active (12 units)
-#   V4  in-VM units active via ssh to VM_IP (5 units)
+#   V4  in-VM units active via ssh to ${VM_IP} (5 units)
 #   V5  phase4_diag.sh VERIFY_FAILS=0 (read-only)
 #   V6  phase5_diag.sh VERIFY_FAILS=0 (read-only)
 #   V7  phase6_diag.sh VERIFY_FAILS=0 (read-only)
@@ -39,8 +39,33 @@
 
 set -uo pipefail
 
-LOG=/home/USERNAME/Documents/SystemBuild/phase7.out
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+LOG="${SITE_HOME}/Documents/SystemBuild/phase7.out"
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
 OUTDIR=/tmp/opencode
 mkdir -p "$OUTDIR"
 
@@ -50,7 +75,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # symlink-takeover guard on the log path: root never writes through a link
-for LCHK in "$LOG" /home/USERNAME/Documents/SystemBuild; do
+for LCHK in "$LOG" "${SITE_HOME}/Documents/SystemBuild"; do
     if [ -L "$LCHK" ]; then
         echo "FATAL: $LCHK is a symlink — refusing to run (symlink-takeover guard)." >&2
         exit 1
@@ -58,8 +83,8 @@ for LCHK in "$LOG" /home/USERNAME/Documents/SystemBuild; do
 done
 
 exec > >(tee "$LOG") 2>&1
-# best-effort hand-back of the transcript to USERNAME on every exit path
-trap 'chown USERNAME:USERNAME "$LOG" 2>/dev/null; chmod 640 "$LOG" 2>/dev/null' EXIT
+# best-effort hand-back of the transcript to ${SITE_USER} on every exit path
+trap 'chown "${SITE_USER}:${SITE_USER}" "$LOG" 2>/dev/null; chmod 640 "$LOG" 2>/dev/null' EXIT
 
 umask 077
 
@@ -77,8 +102,8 @@ HOST="$(hostname)"
 DEB_KEY=/etc/media-vm/deploy_ed25519
 DEB_KH=/etc/media-vm/deploy_known_hosts
 KH_ALT=/etc/media-vm/known_hosts
-VM_USER=USERNAME
-VM_IP=VM_IP
+# VM_USER / VM_IP come from site.env (identifiers redacted — M2 batch B).
+VM_USER="$SITE_USER"
 MEDIA_ASSISTANT_ENV=/opt/media-assistant/.env
 
 ssh_opts=(-i "$DEB_KEY" -o IdentitiesOnly=yes
@@ -233,9 +258,9 @@ for U in litellm hermes mediabot; do
         fail "user $U missing (Phase 1–2 state)"
     fi
 done
-JP="$(stat -c '%U:%G %a' /home/USERNAME 2>/dev/null)"
-[ "$JP" = "USERNAME:USERNAME 750" ] && pass "/home/USERNAME 750 USERNAME:USERNAME" \
-                                || fail "/home/USERNAME: '$JP' (want 'USERNAME:USERNAME 750')"
+JP="$(stat -c '%U:%G %a' "${SITE_HOME}" 2>/dev/null)"
+[ "$JP" = "${SITE_USER}:${SITE_USER} 750" ] && pass "${SITE_HOME} 750 ${SITE_USER}:${SITE_USER}" \
+                                || fail "${SITE_HOME}: '$JP' (want '${SITE_USER}:${SITE_USER} 750')"
 
 V2_ENV_OK=1
 for EF in /etc/litellm/litellm.env /etc/hermes/hermes.env /opt/media-assistant/.env \
@@ -447,11 +472,11 @@ if [ "$SSH_UP" -eq 1 ]; then
         fail "compose spec missing: $COMPOSE"
     fi
 
-    # (6) env keys of record that today point at VM_IP — the exact
+    # (6) env keys of record that today point at ${VM_IP} — the exact
     # touch-list for the migration (key NAMES only; values are not secrets
     # but are never echoed here).
     if [ -f "$MEDIA_ASSISTANT_ENV" ]; then
-        MHKEYS="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=.*192\.168\.122\.10' "$MEDIA_ASSISTANT_ENV" 2>/dev/null \
+        MHKEYS="$(grep -E "^[A-Za-z_][A-Za-z0-9_]*=.*${VM_IP//./\\.}" "$MEDIA_ASSISTANT_ENV" 2>/dev/null \
                   | cut -d= -f1 | tr '\n' ' ')"
         if [ -n "$MHKEYS" ]; then
             note "env keys pointing at $VM_IP today (migration touch-list; names only):"

@@ -29,12 +29,25 @@
 
 set -uo pipefail
 
+# --- site values (M2 batch B2) ------------------------------------------------
+# Identifiers live in /etc/systembuild/site.env (root:root 0600, gitignored;
+# create it with: sudo bash phase8_site_env.sh). Values already exported in the
+# environment (tests, wrappers) win over the file. This script reads the VM's
+# APIs, so it fails closed when neither source provides them.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ -z "${VM_IP:-}" ] && [ -r "$SITE_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$SITE_ENV"
+fi
+: "${VM_IP:?FATAL: site config not found ($SITE_ENV) and VM_IP not exported — run phase8_site_env.sh as root}"
+: "${SITE_USER:?FATAL: site config not found ($SITE_ENV) and SITE_USER not exported — run phase8_site_env.sh as root}"
+
 TERM_IN="${1:-}"
 [ -n "$TERM_IN" ] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo bash $0" >&2; exit 1; }
 
-RD="http://VM_IP:7878"
-QB="http://VM_IP:8080"
+RD="http://${VM_IP}:7878"
+QB="http://${VM_IP}:8080"
 ENVF=/opt/media-assistant/.env
 # fix 71 — permanent WebUI credential (600 root:root), written by
 # `qbt_admin.sh --set-password`. Read BEFORE the container log: once a permanent
@@ -42,7 +55,7 @@ ENVF=/opt/media-assistant/.env
 QBPWF=/etc/media-vm/qbt_webui_password
 K=(-i /etc/media-vm/deploy_ed25519 -o IdentitiesOnly=yes
    -o UserKnownHostsFile=/etc/media-vm/known_hosts)
-VM=USERNAME@VM_IP
+VM="${SITE_USER}@${VM_IP}"
 
 TMP="$(mktemp -d)"
 JAR="$TMP/qb.cookies"
@@ -444,7 +457,7 @@ fi
 
 # opt-in write: point the qBittorrent client at the compose service name. This
 # is the documented value for every app-to-app field (manual 10a / §8c): an IP
-# host (VM_IP) hangs from inside a container because the packet enters
+# host (${VM_IP}) hangs from inside a container because the packet enters
 # the VM INPUT chain from 172.18.0.x, which ufw does not allow.
 if [ "${2:-}" = "--fix-client-host" ]; then
     echo "== fix: Radarr's qBittorrent host -> 'gluetun' =="
@@ -485,7 +498,7 @@ PY
     fi
 fi
 
-for U in "http://gluetun:8080" "http://VM_IP:8080"; do
+for U in "http://gluetun:8080" "http://${VM_IP}:8080"; do
     C="$(ssh "${K[@]}" -o ConnectTimeout=15 "$VM" \
         "sudo docker exec radarr curl -s -o /dev/null -w '%{http_code}' --max-time 8 '$U'" \
         2>/dev/null)"
@@ -607,7 +620,7 @@ if [ "${2:-}" = "--fix-qbt-auth" ]; then
     fi
     C=""
     for _ in $(seq 1 60); do
-        C="$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://VM_IP:8080/ 2>/dev/null)"
+        C="$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://${VM_IP}:8080/ 2>/dev/null)"
         [ "$C" = "200" ] && break
         sleep 1
     done
@@ -727,9 +740,12 @@ fi
 
 # ---- 4. Inside media-vm: the file on disk + the Jellyfin library item -----
 echo "== media-vm (files + Jellyfin) =="
+# LS_BASES: Jellyfin base-URL candidates, VM bind first then loopback (the
+# compose file pins the published port to ${VM_IP} — see site.env).
+LS_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096" \
 ssh "${K[@]}" -o ConnectTimeout=15 "$VM" \
-    "sudo env LS_TERM=$(printf %q "$TERM_IN") python3 -" > "$TMP/vm.json" <<'PY'
-import json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+    "sudo env LS_BASES=$(printf %q "$LS_BASES") LS_TERM=$(printf %q "$TERM_IN") python3 -" > "$TMP/vm.json" <<'PY'
+import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 term = os.environ.get("LS_TERM", "")
 def norm(s): return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
@@ -755,7 +771,7 @@ except OSError as e:
     files.append({"path": "(cannot walk %s: %s)" % (root, e), "size": 0, "mtime": ""})
 
 BASE = None
-for cand in ("http://VM_IP:8096", "http://127.0.0.1:8096"):
+for cand in os.environ.get("LS_BASES", "http://127.0.0.1:8096").split(","):
     try:
         with urllib.request.urlopen(cand + "/System/Info/Public", timeout=8) as r:
             r.read()
@@ -768,7 +784,11 @@ items = []
 if BASE:
     DB = "/data/config/jellyfin/data/jellyfin.db"
     def find_token():
-        tmp = tempfile.mktemp(suffix=".db")
+        # mkdtemp (not mktemp): the DB copy holds an API key, so it must live
+        # in a private 0700 directory that no other user can race or read.
+        # The whole directory is removed in the finally block.
+        tmpdir = tempfile.mkdtemp(prefix="jellyfin-db-")
+        tmp = os.path.join(tmpdir, "jellyfin.db")
         try:
             subprocess.run(["cp", DB, tmp], check=True,
                            stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
@@ -792,9 +812,11 @@ if BASE:
         except Exception:
             return None
         finally:
-            for p in (tmp, tmp + "-wal", tmp + "-shm"):
-                try: os.unlink(p)
-                except OSError: pass
+            try:
+                con.close()
+            except Exception:
+                pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     tok = find_token()
     if tok:
@@ -826,14 +848,15 @@ if BASE:
 print(json.dumps({"files": files, "items": items, "base": BASE}, ensure_ascii=False))
 PY
 
-TERM_IN="$TERM_IN" python3 - "$TMP/vm.json" <<'PY'
+TERM_IN="$TERM_IN" VM_IP="$VM_IP" python3 - "$TMP/vm.json" <<'PY'
 import json, os, sys
 try:
     vm = json.load(open(sys.argv[1]))
 except Exception:
     print("  (could not read the VM result)"); raise SystemExit
 if vm.get("base") is None:
-    print("  Jellyfin is not answering on VM_IP:8096 — check the container")
+    print("  Jellyfin is not answering on %s:8096 — check the container"
+          % os.environ.get("VM_IP", "127.0.0.1"))
 files = vm.get("files") or []
 items = vm.get("items") or []
 # the junk .srt/.sub files should never be mistaken for the feature

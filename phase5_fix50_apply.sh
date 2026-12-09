@@ -2,14 +2,15 @@
 #
 # Phase 5 — fix 50: make jellyfin-lan-proxy.socket survive a reboot.
 #
-# Run AS ROOT on HOSTNAME (this host has no sudo — root console or `su -`).
+# Run AS ROOT on the site host (HOST_NAME from site.env; this host has no
+# sudo — root console or `su -`).
 # Idempotent: re-running converges to the same state.
 #
 # Why this exists
 #   1. A socket unit ordered After=network-online.target is a boot-time
 #      ordering cycle: sockets.target is ordered before basic.target ->
 #      network-online.target, so systemd deletes the socket's start job and
-#      nothing listens on HOST_LAN_IP:8096 after a reboot.
+#      nothing listens on ${LAN_IP}:8096 after a reboot.
 #   2. Without FreeBind=yes the socket starts before DHCP assigns the pinned
 #      LAN address and bind() fails with EADDRNOTAVAIL ("Cannot assign
 #      requested address").
@@ -22,25 +23,50 @@
 #   3. atomically writes the two unit files (root-only temp + rename)
 #   4. daemon-reload; restarts the socket ONLY when the listener is not up
 #      (an already-listening socket is never dropped needlessly)
-#   5. waits for HOST_LAN_IP:8096 and probes it end-to-end
+#   5. waits for ${LAN_IP}:8096 and probes it end-to-end
 #   6. installs the canonical root-owned Phase 5 copies via
 #      phase5_step1_install.sh  (SKIP_INSTALL=1 to skip)
 #
 # Usage:
-#   bash /home/USERNAME/Documents/SystemBuild/phase5_fix50_apply.sh
-#   SKIP_INSTALL=1 bash /home/USERNAME/Documents/SystemBuild/phase5_fix50_apply.sh
+#   bash ${SITE_HOME}/Documents/SystemBuild/phase5_fix50_apply.sh
+#   SKIP_INSTALL=1 bash ${SITE_HOME}/Documents/SystemBuild/phase5_fix50_apply.sh
 #
 # This script does NOT touch SSH, ufw, libvirt, the media-vm, or any other
 # unit. It does NOT reboot the host.
 #
 set -euo pipefail
 
-SRC_DIR="${SRC_DIR:-/home/USERNAME/Documents/SystemBuild}"
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+SRC_DIR="${SRC_DIR:-${SITE_HOME}/Documents/SystemBuild}"
 UNIT_DIR=/etc/systemd/system
 SOCKET="$UNIT_DIR/jellyfin-lan-proxy.socket"
 SVC="$UNIT_DIR/jellyfin-lan-proxy.service"
 INSTALLER="$SRC_DIR/phase5_step1_install.sh"
-LAN_IP=HOST_LAN_IP
+# LAN_IP comes from site.env (identifier redacted from this file — M2 batch B).
 
 red()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
 grn()  { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -85,13 +111,15 @@ put_unit() {
 
 # fix 50 — NO [Unit] ordering on a socket unit, and FreeBind so the pinned
 # LAN IP can be bound before DHCP assigns it. Never a wildcard.
-put_unit "$SOCKET" <<'SOKEOF'
+# Heredoc UNQUOTED on purpose: ${LAN_IP} comes from site.env (M2 batch B) and
+# the unit body carries no other shell-expandable text.
+put_unit "$SOCKET" <<SOKEOF
 [Unit]
-Description=Jellyfin LAN proxy listener (HOST_LAN_IP:8096 -> media-vm 8096)
+Description=Jellyfin LAN proxy listener (${LAN_IP}:8096 -> media-vm 8096)
 
 [Socket]
 # Pin to the LAN address - never a wildcard.  The ONLY port media exposes.
-ListenStream=HOST_LAN_IP:8096
+ListenStream=${LAN_IP}:8096
 ReusePort=yes
 Backlog=100
 # fix 50 — bind before DHCP assigns the LAN IP; packets are delivered once it
@@ -106,7 +134,7 @@ SOKEOF
 info "[written] $SOCKET (root:root 644, FreeBind=yes, no network-online ordering)"
 
 # fix 50 — ordering lives on the SERVICE, where it is legal.
-put_unit "$SVC" <<'SVCEOF'
+put_unit "$SVC" <<SVCEOF
 [Unit]
 Description=Jellyfin LAN proxy relay (systemd-socket-proxyd)
 Requires=jellyfin-lan-proxy.socket
@@ -115,7 +143,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd VM_IP:8096
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd ${VM_IP}:8096
 DynamicUser=yes
 ProtectHome=yes
 PrivateTmp=yes
@@ -126,7 +154,7 @@ RestrictAddressFamilies=AF_INET AF_UNIX
 # fix 21 — IP-level sandbox: this relay may talk ONLY to the local LAN
 # subnet and the media-vm bridge address (deny-by-default).
 IPAddressDeny=any
-IPAddressAllow=192.168.1.0/24 VM_IP
+IPAddressAllow=${LAN_SUBNET} ${VM_IP}
 Restart=on-failure
 RestartSec=5
 

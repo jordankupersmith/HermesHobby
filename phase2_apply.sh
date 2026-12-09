@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 #
 # Phase 2 — Service-user isolation & secret skeleton
-# Host: HOSTNAME (Ubuntu 26.04)   Architecture: Option A
+# Host: ${HOST_NAME} (from site.env; Ubuntu 26.04)   Architecture: Option A
 #
 # ROOT-ONLY, IDEMPOTENT, ADDITIVE.  All apply + verification output is ECHOED
 # to stdout so it can be captured to a log file that the agent reads directly:
 #
-#   sudo bash /home/USERNAME/Documents/SystemBuild/phase2_apply.sh 2>&1 \
-#     | tee /home/USERNAME/Documents/SystemBuild/phase2.out
+#   sudo bash ${SITE_HOME}/Documents/SystemBuild/phase2_apply.sh 2>&1 \
+#     | tee ${SITE_HOME}/Documents/SystemBuild/phase2.out
 #
 # (or, if already in a root shell: bash ... 2>&1 | tee .../phase2.out)
-# The script best-effort chowns that conventional log path to USERNAME:644 at
-# the very end, so the agent can always read it regardless of root's umask.
+# The script best-effort chowns that conventional log path to ${SITE_USER}:644
+# at the very end, so the agent can always read it regardless of root's umask.
 #
 # This script does NOT: touch sshd/ssh.socket/UFW/LVM, format or mount the
 # 90G media LV, restart/enable any service, install packages, contact the
@@ -21,7 +21,32 @@
 
 set -euo pipefail
 
-LOG=/home/USERNAME/Documents/SystemBuild/phase2.out
+# ---- site config (M2 batch B: identifiers are NOT tracked in this file) ----
+# LAN/subnet/VM/host/user values come from /etc/systembuild/site.env
+# (root:root 0600, gitignored). Create it with: sudo bash phase8_site_env.sh
+# This script is OPERATIONAL: it never falls back to the placeholder-only
+# site.env.example — it fails closed when the real site config is absent.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
+if [ ! -r "$SITE_ENV" ]; then
+    echo "FATAL: site config not found ($SITE_ENV); run phase8_site_env.sh as root" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SITE_ENV"
+# fail closed on a half-filled / placeholder site config (these are exactly the
+# tokens site.env.example ships; a real file must never carry them).
+for _V in LAN_IP LAN_SUBNET VM_IP HOST_NAME SITE_USER SITE_HOME; do
+    eval "_VV=\${$_V:-}"
+    case "$_VV" in
+        ''|HOST_LAN_IP|HOST_LAN_SUBNET|VM_IP|HOST_NAME|SITE_USER|SITE_HOME|MAC_USER|MAC_HOST|MAC_HOST_IP|MAC_DIR|VPN_EXIT_IP_1|VPN_EXIT_IP_2|VPN_TUNNEL_IP|*USERNAME*)
+            echo "FATAL: $_V is missing or still a placeholder in $SITE_ENV — run phase8_site_env.sh as root" >&2
+            exit 1
+            ;;
+    esac
+done
+unset _V _VV
+
+LOG="${SITE_HOME}/Documents/SystemBuild/phase2.out"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: Phase 2 must be run as root (e.g. 'sudo bash $0')." >&2
@@ -148,9 +173,9 @@ if [ -d /home/hermes ]; then
 else
     fail "/home/hermes missing (useradd -m should have created it)"
 fi
-chown USERNAME:USERNAME /home/USERNAME
-chmod 750 /home/USERNAME
-echo "  [ok]      /home/USERNAME -> USERNAME:USERNAME 750 (re-asserted)"
+chown "${SITE_USER}:${SITE_USER}" "${SITE_HOME}"
+chmod 750 "${SITE_HOME}"
+echo "  [ok]      ${SITE_HOME} -> ${SITE_USER}:${SITE_USER} 750 (re-asserted)"
 
 sub "APPLY 4/5 — .env skeletons (comment-only, 600, owned by service user)"
 write_env /etc/litellm/litellm.env litellm:litellm <<'EOF'
@@ -183,7 +208,7 @@ write_env /opt/media-assistant/.env mediabot:mediabot <<'EOF'
 # LIDARR_URL=       LIDARR_API_KEY=
 # BAZARR_URL=       BAZARR_API_KEY=
 # JELLYFIN_URL=     JELLYFIN_API_KEY=
-# All targets live on media-vm (VM_IP) via libvirt NAT / wired bridge.
+# All targets live on media-vm (${VM_IP}) via libvirt NAT / wired bridge.
 # TELEGRAM_BOT_TOKEN=   # only if a bot front-end is added in a later phase
 EOF
 
@@ -245,7 +270,7 @@ check_dir /opt/litellm         750 litellm:litellm
 check_dir /etc/hermes          750 root:hermes
 check_dir /home/hermes         700 hermes:hermes
 check_dir /opt/media-assistant 750 mediabot:mediabot
-check_dir /home/USERNAME         750 USERNAME:USERNAME
+check_dir "${SITE_HOME}"         750 "${SITE_USER}:${SITE_USER}"
 
 sub "V4 — .env files (600, owned; contents protected)"
 check_env() {
@@ -271,14 +296,14 @@ check_env /etc/litellm/litellm.env  litellm:litellm
 check_env /etc/hermes/hermes.env    hermes:hermes
 check_env /opt/media-assistant/.env mediabot:mediabot
 
-sub "V5 — hermes cannot read /home/USERNAME (isolation)"
-iso_out="$(runuser -u hermes -- ls /home/USERNAME 2>&1)" && iso_rc=0 || iso_rc=$?
-echo "  runuser -u hermes -- ls /home/USERNAME  -> rc=$iso_rc"
+sub "V5 — hermes cannot read ${SITE_HOME} (isolation)"
+iso_out="$(runuser -u hermes -- ls "${SITE_HOME}" 2>&1)" && iso_rc=0 || iso_rc=$?
+echo "  runuser -u hermes -- ls ${SITE_HOME}  -> rc=$iso_rc"
 echo "    output: $iso_out"
 if [ "$iso_rc" -eq 0 ]; then
-    fail "hermes COULD read /home/USERNAME — isolation broken"
+    fail "hermes COULD read ${SITE_HOME} — isolation broken"
 else
-    pass "hermes is DENIED access to /home/USERNAME"
+    pass "hermes is DENIED access to ${SITE_HOME}"
 fi
 
 sub "V6 — no privileged group membership (re-check)"
@@ -328,9 +353,9 @@ else
 fi
 
 # Best-effort: guarantee the conventional log path is readable by the agent
-# (USERNAME), no matter which uid/umask wrote it.
+# (${SITE_USER}), no matter which uid/umask wrote it.
 if [ -f "$LOG" ]; then
-    chown USERNAME:USERNAME "$LOG" 2>/dev/null || true
+    chown "${SITE_USER}:${SITE_USER}" "$LOG" 2>/dev/null || true
     chmod 644 "$LOG" 2>/dev/null || true
 fi
 
