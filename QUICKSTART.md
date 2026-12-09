@@ -152,6 +152,15 @@ filled copy. `phase7_guardrail_test.sh` G8 and G12 check this.
 
 After a reboot, read `OPERATIONS.md` §1 and run `sudo bash phase7_diag.sh`.
 
+## Phase 8 — documentation, licence, backup, showcase (in progress)
+
+Phase 8 adds no media service. It covers the Apache-2.0 licence (`LICENSE`,
+`NOTICE`), the documentation truth pass, the backup and restore procedure
+(`OPERATIONS.md`), CI for the offline suites (`.github/workflows/offline.yml`)
+and the release tag. The active plan and backlog are `TODO.md` (Phase 8
+section) and the plan at `~/.opencode/plan/2026-12-04-phase8-plan.md`. Nothing
+in Phase 8 changes the live stack's ports, firewall or VPN posture.
+
 ## Topology
 
 Two machines are assumed:
@@ -160,10 +169,14 @@ Two machines are assumed:
 - **Guest** (`media-vm`): `VM_IP`, reachable via deploy key at
   `/etc/media-vm/deploy_ed25519`.
 
-A single-host install is supported if qBittorrent shares gluetun's network
-namespace, the VPN kill switch is proven with the tunnel down, admin ports are
-never on the LAN, and firewall guards are carried to the host. The VM is
-defence-in-depth, not the security property itself.
+The Phase 5–7 scripts build this KVM `media-vm` design. They do not provision a
+flat (no-VM) install. The single-host note below describes the conditions under
+which the VM could be dropped; it is not a supported script path today.
+
+A single-host install would need qBittorrent sharing gluetun's network
+namespace, the VPN kill switch proven with the tunnel down, admin ports never on
+the LAN, and firewall guards carried to the host. The VM is defence-in-depth,
+not the security property itself.
 
 ## Safety rules (do not violate)
 
@@ -173,8 +186,10 @@ defence-in-depth, not the security property itself.
   route.
 - **Version pairing:** Jellyfin server and TV client must be on the same major
   (12.x ↔ 12.x). The 12.x DB migration is one-way.
-- **Normalizer:** one audio track, zero embedded subtitles, video copied
-  byte-for-byte. A 43 GB → ~32 GB shrink is expected.
+- **Normalizer:** one audio track, Spanish subtitle tracks kept (`spa`/`es`
+  variants), every other subtitle language dropped, video copied byte-for-byte.
+  A 43 GB → ~32 GB shrink is expected. Bazarr's Latin American Spanish `.srt`
+  is preferred by Jellyfin but is not the only Spanish track kept (fix 78).
 - **Secrets:** never commit `vpn.env`, API keys, or `.env` files. They are
   root-only on the host.
 
@@ -193,6 +208,7 @@ defence-in-depth, not the security property itself.
 
 ## Further reading
 
+- `RESUME.md` — current handoff (one screen).
 - `PROJECT_MEMORY.md` §2a — version-pairing invariant.
 - `phase5_manual_steps.md` Step 10 — operator runbook.
 - `AGENTS.md` Rule 3 — change protocol for script edits.

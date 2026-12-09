@@ -690,6 +690,393 @@ apply): `RADARR_URL` / `RADARR_API_KEY`, `BAZARR_URL` / `BAZARR_API_KEY`,
 `/api/v2/torrents/info` — add a `QBITTORRENT_USER`/`QBITTORRENT_PASS` pair (or a
 qBt API key) to that same harvest when Phase 6 starts. Never echo values.
 
+## Open — assistant / notifications
+
+- [ ] **Delay the Telegram ready notice until subtitle processing finishes** — added 2026-12-09, owner-requested. **PLANNED (not implemented).**
+      - **Current:** `media_assistant.py` `mark_ready()` sends "Lista para ver … subtítulos es-LA: <sí|pendiente>" once the title is imported and either the normalizer reports done (`is_normalized`) or `READY_GRACE_SECONDS` (900 s) expires. `bazarr_subtitle_status()` is only a read at send time, so the notice can arrive while Bazarr is still searching/upgrading subs (owner saw this).
+      - **Want:** withhold the ready notice until Bazarr has finished processing that title, then send once with the final status.
+      - **Do not gate on `es-LA: sí`:** Bazarr may never find an accepted es-LA track (*La bola negra* has only Castilian HI; `code3` not in ES-MX/ES-419/ES-US/ES-LA), so a strict "sí" gate would suppress the notice forever. Gate on Bazarr *finished* (history/queue or upgraded/processed signal for the title), with a bounded `SUBTITLE_GRACE_SECONDS` fallback so a stuck Bazarr still yields exactly one notice.
+      - Keep the normalizer wait; the combined gate stays exactly-once via `announced_ready` and must not re-announce after restart.
+      - **Files:** `media_assistant.py` (`mark_ready`, `bazarr_subtitle_status`, state-machine loop, new `SUBTITLE_GRACE_SECONDS`); `tests/test_media_assistant.py` (pending sub → no notice; Bazarr finished → one notice with final status; never-found + timeout → exactly one notice; restart idempotence); add the key to `media-assistant.env.example` if introduced.
+      - **Acceptance:** unit tests cover the cases above; live notice is delayed until subtitle processing ends and is still sent exactly once.
+
+## Phase 8 — IN PROGRESS (2026-12-04)
+
+Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
+
+- [x] **P8-A7 — repo-level hardening: M5 + L1/L2/L3 (offline).**
+      - **M5** — `phase1_apply.sh` step 1 (`cp ~/.opencode/plan/PROJECT_MEMORY.md`)
+        **deleted**: it would overwrite the repo's live 190 KB log with a stale
+        snapshot. `PROJECT_MEMORY.md` is now maintained in the repo only. The
+        remaining steps were renumbered 1–7 (verification 7a–7f).
+      - **L1/L2** — `jellyfin_admin.sh` and `library_status.sh` no longer use
+        `tempfile.mktemp()` for the Jellyfin DB copy (a predictable name in a
+        shared directory, holding an API key). Both use
+        `tempfile.mkdtemp(prefix="jellyfin-db-")` and `shutil.rmtree` the whole
+        directory in `finally`. The token is still never printed.
+      - **L3** — `make_playback_test.sh` no longer uses the fixed `/tmp/dbchk`;
+        it uses `mktemp -d /tmp/dbchk.XXXXXX` + `trap ... EXIT`, and the path
+        reaches python via `DB=... python3` instead of a hard-coded string.
+      - **`.gitignore`** — added `*.db`, `*.db-*`, `*.sqlite*`, `*.tar.gz`,
+        `*.crt`, `*.p12`, `*.bak` and backup-only JSON patterns (a plain
+        `*.json` is deliberately not ignored). No tracked file became ignored.
+      - Gates: `bash -n` on all four scripts; all embedded python heredocs
+        `ast.parse` clean; `phase5_guardrail_test.sh` and
+        `phase7_guardrail_test.sh` → `VERIFY_FAILS=0`; all 23 offline suites in
+        `tests/` pass. No apply/diag/install was run (offline parts only).
+
+- [x] **P8-A6 — audit M3: credentials never in curl argv (offline).**
+      - `qbt_admin.sh` `qb_login` no longer passes the WebUI password as
+        `--data-urlencode "password=$pass"` (world-readable in `ps`): python3
+        reads it from the environment, urlencodes it, and feeds curl a
+        `data = "..."` config on a pipe (`qb ... -K -`). The POST body is
+        byte-identical to the old form-field trio
+        (`username=admin`, `password=<pass>`, `referer=localhost:8080`) —
+        verified against a loopback echo server.
+      - `qbt_admin.sh`'s two Radarr queue probes use a new `rd_curl` helper
+        (`X-Api-Key` header via `curl -K -` stdin config, never argv).
+      - `phase7_diag.sh`: new `scurl` helper; all 8 secret-bearing probes
+        converted — 3x Radarr `X-Api-Key`, 2x Bazarr `X-API-KEY`, 3x
+        `Authorization: Bearer` (Hermes models, LiteLLM models, LiteLLM
+        forbidden-model). The literal `diag-garbage-key` negative probe is
+        untouched (not a secret).
+      - `phase5_diag.sh` needed **no** change — every curl probe there is a
+        keyless public endpoint; a regression assertion now guards it.
+      - Guardrails: `phase7_guardrail_test.sh` **G17** (no secret-bearing
+        `-H "…: $…"` pattern, no bare `curl` naming a secret variable,
+        `scurl` helper + `-K -` pipe present) and `phase5_guardrail_test.sh`
+        **G43** (no `--data…password=$` / `-H "X-Api-Key: $…"` in
+        `qbt_admin.sh`, safe replacements present, `phase5_diag.sh` stays
+        keyless). 5 mutation runs (11 assertion tags) all caught; files
+        restored hash-identical.
+      - Proven with `/proc/<pid>/cmdline` during a live `-K -` request: argv
+        is `curl -s -K - <url>`, the secret value absent from the entire
+        `ps` table.
+      - Gates: `bash -n` on all touched scripts; both guardrails
+        `VERIFY_FAILS=0`. No apply/diag/install run (offline parts only).
+
+- [ ] **P8-A6 follow-up — same argv-leak class still open outside this task's
+      scope** (none are gate scripts; all pass secrets as curl arguments):
+      `library_status.sh` (`-H "X-Api-Key: $RDK"` x6, `--data-urlencode
+      "password=$1"`), `phase3_diag.sh` (`Bearer $svc_val`),
+      `phase4_diag.sh` (`Bearer $ASKEY/$LMKEY` x3), `bazarr_status.sh`
+      (`X-Api-Key: $RDK`), `phase3_guardrail_test.sh` (`Bearer
+      $LITELLM_MASTER_KEY` x2 — needs a live key, so its fix is Phase-3
+      scoped). Fix with the same `curl -K -` stdin-config pattern when those
+      phases are next touched; note that a repo-wide static ban would fail
+      today, which is why G17/G43 scope only the files fixed here.
+
+- [x] **P8-C1 — scripted encrypted weekly backup (offline; live steps owner-run).**
+      - **New files:** `phase8_backup.sh`, `systembuild-backup.service`,
+        `systembuild-backup.timer`, `phase8_step1_install.sh`.
+      - **`phase8_backup.sh`** — modes `--plan` (default; unprivileged, offline,
+        writes nothing, reads no secrets), `--apply`/`--run`, `--verify
+        <archive>`, `--restore-check <archive>`, `--help`. `umask 077`, private
+        `mktemp -d` + trap cleanup, `flock -n` on
+        `/run/lock/systembuild-backup.lock`. Dest `BACKUP_DEST`
+        (default `/var/backups/systembuild`, dir 0700, archive 0600 + `.sha256`).
+        GPG `--batch --yes --pinentry-mode loopback --passphrase-file
+        <path> --symmetric --cipher-algo AES256` with `GNUPGHOME` inside the
+        private workdir; the passphrase file (`/etc/systembuild/
+        backup.passphrase`, env-overridable) is never echoed and its value
+        never touches argv.
+      - **Scope (config+secrets, NOT media):** `/data/config` pulled from
+        media-vm via the deploy key with cache/transcodes/logs excluded;
+        `/etc/media-vm`, `/etc/litellm`, `/etc/hermes`,
+        `/opt/media-assistant`, `/var/lib/media-assistant`,
+        `/var/lib/media-rename`, `/var/lib/media-research`,
+        `/var/backups/phase5`, plus a `git bundle --all` of the repo. Every
+        `*.db`/`*.sqlite*` is copied with `sqlite3 .backup` (python3 sqlite3
+        backup API fallback — `sqlite3` CLI is absent on the host) and
+        `PRAGMA integrity_check`-gated, VM-side and again locally; a live DB
+        is never `cp`'d.
+      - **Order of operations:** collect → manifest (paths + sha256 + counts,
+        no secret values) → tar.gz → GPG → `.sha256` → **verify the new
+        archive** → prune `*-systembuild.tar.gz.gpg` older than 28 days (only
+        after verify; the name filter spares other files such as the
+        pre-rewrite bundle) → scp to the Mac.
+      - **Mac offsite:** `BACKUP_MAC=USERNAME@MAC_HOST`,
+        `BACKUP_MAC_DIR=/Users/USERNAME/Documents`; `ssh -o BatchMode=yes`
+        precheck, then `scp -o BatchMode=yes` of archive + `.sha256`, then a
+        remote `shasum -a 256 -c`. A Mac failure exits non-zero (backup
+        failure → hourly retry).
+      - **Units:** service `Type=oneshot`, `Restart=on-failure`,
+        `RestartSec=3600`, `StartLimitIntervalSec=0` (hourly retry forever),
+        sandboxing documented in-file (`ProtectSystem=strict`,
+        `ProtectHome=read-only`, `PrivateTmp`, `ReadWritePaths`; network left
+        unsandboxed because SSH to media-vm and the Mac is the point). Timer
+        weekly, `Persistent=true`, `WantedBy=timers.target`.
+      - **Installer** (`phase8_step1_install.sh`, phase7-style): root-only
+        canonical copies under `/usr/local/sbin/phase8/`, units into
+        `/etc/systemd/system/`, `daemon-reload`, enables the timer **without
+        starting a backup**; creates `/etc/systembuild` 0700 and
+        `/var/backups/systembuild` 0700; **never overwrites** the passphrase
+        and creates it only from an owner-supplied `PASSPHRASE_SOURCE` file
+        (no value generated/echoed).
+      - **Gates run:** `bash -n` on all four files; the 3 embedded python
+        heredocs pass `ast.parse`; `--help` and `--plan` succeed
+        unprivileged (`--plan` touches neither `/var/backups` nor secrets);
+        functional smoke tests of the core pipeline from functions-only
+        sourcing — safe DB copy (incl. non-SQLite `*.db` magic fallback and
+        symlink/dir handling), manifest (no secret values), tar+GPG+sha256,
+        `--restore-check` (integrity checks + `git bundle verify`), and
+        failure gates: tampered archive (sha256 mismatch), mode ≠ 0600,
+        truncated archive, retention pruning (only old `*-systembuild*`,
+        spares other files), Mac precheck failure → non-zero, unknown option,
+        missing passphrase. `systemd-analyze verify` clean except the
+        expected pre-install ExecStart note. **Not run here:** the real
+        install (no sudo on this host), `--apply`, timer start.
+      - **Owner-run remainder:** `sudo bash phase8_step1_install.sh`; place
+        `/etc/systembuild/backup.passphrase` (owner-supplied value + LastPass
+        copy); enable Mac Remote Login + authorize the HOSTNAME key;
+        `--plan` → `--apply` → `--verify` → `--restore-check` on the real
+        archive; confirm the copy lands on the Mac; `systemctl start
+        systembuild-backup.timer` (or reboot). Details:
+        `phase5_manual_steps.md` Step 11, `OPERATIONS.md` §9.
+
+- [x] **P8-A5 — digest-pin the nine images (offline).**
+      - Every `image:` in `phase5_compose.yaml` is `<repo>@sha256:<digest>`; the
+        tag of record stays as a comment on the same line. Gate: `phase8_guardrail_test.sh`
+        G6 (9/9 pinned) and the phase 5 guardrail's digest assertions.
+      - **Not re-verified live this session:** the digests were not re-resolved
+        against the registries (`docker buildx imagetools inspect`). Owner-run
+        re-check before the v1.0.0 tag: `phase5_manual_steps.md` §12c.
+
+- [x] **P8-D3 — Phase 8 gates (offline + live read-only).**
+      - `phase8_guardrail_test.sh` G0–G10 (licence, fix 78 subtitle policy,
+        no stale status, `.gitignore`, backup wiring, digest pins, LAN/VPN
+        identifiers, backup docs + P8-C2 suite, diag read-only).
+      - `phase8_diag.sh` D1–D8 (repo clean/pushed/origin/LICENSE, newest archive
+        age/mode/members, `/tmp/opencode` secret names, canonical install drift,
+        timer enabled, Mac reachability). Root-only checks SKIP without root.
+      - **Open:** G7 (LAN/VPN identifiers) and D3 (origin name) fail until the
+        M3 rename and M4 rewrite land. `PHASE8_ALLOW_PRE_REWRITE=1` is the only
+        interim downgrade, and it prints a banner.
+      - **Phase 5 guardrail fixed in the same change:** RESUME.md lost the live
+        pins, next commands and fix 61 pointer in the Phase 8 rewrite; restored
+        (G23/G24 pass). No assertion was weakened.
+      - Manual: `phase5_manual_steps.md` Step 12.
+
+- [x] **P8-M2 batch A — site-config refactor of the phase 5 core (offline; 2026-12-09).**
+      LAN/VPN identifiers are gone from the three phase 5 core scripts; the real
+      values now come from `/etc/systembuild/site.env` (root:root 0600, gitignored).
+      - **New `site.env.example`** (tracked, placeholders only; `*.env` is
+        gitignored with an explicit `!*.env.example` allow) and **new
+        `phase8_site_env.sh`** — root helper that installs `site.env` (dir 0700,
+        file 0600 root:root) from `--from-env` / `--interactive` / key=value
+        args; `--plan` prints the target path and key names only (never values);
+        refuses to overwrite without `--force`; rejects placeholder values
+        (`HOST_LAN_IP`, `USERNAME`, …) so a half-filled file cannot be installed.
+      - **`phase5_apply.sh` / `phase5_diag.sh`** source `/etc/systembuild/site.env`
+        near the top and **fail closed** when it is missing or still carries
+        placeholders (`FATAL: site config not found … run phase8_site_env.sh as
+        root`). They never fall back to the example (operational scripts). Every
+        operational literal was replaced: `HOST_LAN_IP`→`$LAN_IP`,
+        `192.168.1.0/24`→`$LAN_SUBNET`, `VM_IP`→`$VM_IP`,
+        `HOSTNAME`→`$HOST_NAME`, `/home/USERNAME`→`$SITE_HOME`,
+        `USERNAME`-as-username→`$SITE_USER` (`jordankupersmith` / the GitHub URL
+        untouched; `192.168.122.0/24` (libvirt subnet) and `192.168.1.1`
+        (gateway probe) are not redaction targets and stay).
+      - Single-quoted remote SSH commands were converted to double quotes so the
+        variables expand (`sudo bash /home/${SITE_USER}/p5_vm_setup.sh`, etc.).
+        The two quoted Python heredocs could NOT be safely unquoted (they carry
+        `\`-line continuations), so `media-rename`'s default URL uses a
+        `__SITE_VM_IP__` token substituted at write time by the apply
+        (`sed -i "s/__SITE_VM_IP__/${VM_IP}/g"` + a fail-closed check that no
+        token survived). The clean heredocs (Caddyfile, socket/service units,
+        `media-research.env`) were unquoted and use `${VAR}` directly.
+      - **`phase5_guardrail_test.sh`** sources `site.env` with a
+        `site.env.example` fallback (offline structural mode) and every
+        value-grep became a strict structural grep for the `${VAR}` reference in
+        context — the Caddyfile/socket/service pins are scoped to their heredoc
+        bodies (extraction via `<<CADDYEOF` / `<<SOKEOF` / `<<SVCEOF`, which are
+        now unquoted) so a mutation of the unit text cannot be masked by the
+        similarly spelled runtime check line. Compose-facing checks (ports scan,
+        fix-57 7359 publish) are value-agnostic structural (single pinned
+        dotted-quad address, never wildcard) until the compose file itself is
+        converted in batch B; no assertion was deleted.
+      - **Gates:** `bash -n` clean on all four scripts; phase 5 guardrail
+        `VERIFY_FAILS=0` (385 PASS); `SITE_ENV=/nonexistent bash phase5_diag.sh`
+        prints the documented fail-closed message; 4 mutations (Caddy `bind`,
+        `ListenStream`, socat pin, ufw 8443 row) each FAILed the guardrail and
+        were restored hash-identical (sha256); runtime expansion of every
+        converted remote command / heredoc / ufw-row regex verified with
+        RFC 5737 test values (test harness, not committed).
+      - **Batch B (next):** the remaining tracked files (compose, phase1–4/6/7,
+        helpers, docs, logs) + creating the real `/etc/systembuild/site.env` on
+        the host before any apply is run. Batch B1 (below) covers the 23
+        operational scripts.
+
+    - [x] **P8-M2 batch B1 — site-config refactor of the remaining operational
+          scripts (offline; 2026-12-09).** All 23 batch-B1 scripts carry no
+          LAN/VPN/host/user literals; the exact batch-A pattern (fail-closed
+          `site.env` sourcing for operational scripts, `site.env.example`
+          fallback for guardrails/read-only tests, structural guardrail greps).
+        - **Converted (operational, fail-closed):** `phase1_apply.sh` (unquoted
+          `SSHEOF`/`SOCKEOF` heredocs carry `${LAN_IP}`; ufw row `${LAN_SUBNET}`),
+          `phase2_apply.sh`, `phase3_apply.sh`, `phase3_env_fix.sh`,
+          `phase4_apply.sh` (SSH-listener case patterns are `"${LAN_IP}:22"`),
+          `phase5_fix50_apply.sh` (unquoted `SOKEOF`/`SVCEOF` units:
+          `ListenStream=${LAN_IP}:8096`, `ExecStart=… ${VM_IP}:8096`,
+          `IPAddressAllow=${LAN_SUBNET} ${VM_IP}`), `phase5_step1_install.sh`,
+          `phase6_apply.sh` (unquoted unit heredoc: media-normalize-sync
+          `ExecStart` ssh `${SITE_USER}@${VM_IP}`; harvest URLs
+          `http://${VM_IP}:$PORT`; the four harvest ssh addresses),
+          `phase6_step1_install.sh`, `phase7_apply.sh` (`VM_USER="$SITE_USER"`,
+          VM IP from site.env; the migration touch-list grep is
+          `grep -E "…${VM_IP//./\\.}"`), `phase7_diag.sh` (same sourcing; S2
+          exact-listener string uses `${LAN_IP}`; the ufw row EREs are built
+          from `LAN_SUBNET_RE="${LAN_SUBNET//./\\.}"`), `phase7_step1_install.sh`,
+          `phase8_step1_install.sh`.
+        - **Converted (read-only, `site.env.example` fallback):**
+          `phase5_fix50_verify.sh` (`grep -qF "ListenStream=${LAN_IP}:8096"`;
+          placeholder config prints a loud note), `phase8_diag.sh`
+          (`BACKUP_MAC` defaults from `${SITE_USER}@${MAC_HOST}`; D8 SKIPs
+          cleanly when the target is unset).
+        - **Guardrails:** `phase4_guardrail_test.sh` G9 chown audit is now
+          structural (flags `chown` lines carrying `${SITE_USER}` outside the
+          exempted log-handback line); `phase7_guardrail_test.sh` G7/G11 scan
+          `media_assistant.py` for the site literals built from the sourced
+          values (placeholder tokens offline, real values as root) and the
+          repo fallback path comes from `${SITE_HOME}`;
+          `phase8_guardrail_test.sh` G7 no longer embeds the identifier regex —
+          with a real site.env it value-scans the tree from the sourced values,
+          offline it runs a structural mode (no `*.sh` hard-assigns a literal
+          identifier; 16 site-aware scripts must reference the `${VAR}` form);
+          `PHASE8_ALLOW_PRE_REWRITE` semantics preserved for the value scan.
+        - **`phase8_backup.sh`:** defaults come from the site.env layer it
+          already sources (`VM_IP`, `SITE_USER`, `MAC_HOST`, `MAC_DIR`,
+          `SITE_HOME`); an explicit env override still wins; there is NO
+          hardcoded fallback — `--apply` fails closed listing the missing
+          keys, `--plan` prints `(unset — install /etc/systembuild/site.env)`
+          and still works unprivileged; `--help` documents the site.env keys.
+        - `phase3_diag.sh` / `phase4_diag.sh` / `phase6_diag.sh` carried
+          comment-only hits (run paths, host name) — reworded, no sourcing
+          needed; `phase3_guardrail_test.sh` had zero hits and is untouched.
+        - **Gates:** `bash -n` clean ×23; `grep -RInE` for the banned literals
+          over the 23 files → 0 hits (also 0 bare `USERNAME`,
+          `192.168.1.0/24`, `MAC_HOST`, `/Users/USERNAME`, `USERNAME@`);
+          guardrails `VERIFY_FAILS=0`: phase3, phase4, phase5, phase7 (all
+          offline green), phase8 with `PHASE8_ALLOW_PRE_REWRITE=1`; remote
+          command / heredoc / ufw-row expansion verified with RFC 5737 values
+          in a local echo harness (not committed). 5 mutations each caught
+          and restored hash-identical: (1) `LAN_IP=<literal>` assignment in
+          `phase7_diag.sh` → phase8 G7 hard-assignment fail; (2) stripping all
+          `${VAR}` references from `phase1_apply.sh` → phase8 G7
+          no-reference fail; (3) an extra `${SITE_USER}` chown in
+          `phase4_apply.sh` → phase4 G9 fail; (4) the VM IP injected into
+          `media_assistant.py` → phase7 G7+G11 fail (value mode); (5) the
+          phase8 `--apply` site-gap die verified functionally.
+        - **Remaining for batch B2:** ~~`phase5_compose.yaml`, remaining
+          helpers/docs/logs~~ (done below); the git-history redaction and
+          creating the real `/etc/systembuild/site.env` on the host before any
+          apply is run.
+
+    - [x] **P8-M2 batch B2 — compose + helpers + CI + tests (offline;
+          2026-12-09).** The remaining tracked carrier files are
+          identifier-free; the batch-A/B1 patterns extended to the last
+          consumers of the site values.
+        - **Shell helpers (14):** `bazarr_policy.sh`, `bazarr_status.sh`,
+          `check_normalize.sh`, `diagnose_subtitles.sh`,
+          `diagnose_tv_playback.sh`, `inspect_bazarr.sh`,
+          `jellyfin_admin.sh`, `library_status.sh`, `make_playback_test.sh`,
+          `media_remove.sh`, `phase0_inspect.sh`, `prowlarr_admin.sh`,
+          `qbt_admin.sh`, `radarr_admin.sh`. VM-touching ones source
+          `/etc/systembuild/site.env` and FAIL CLOSED when it is absent and
+          `VM_IP`/`SITE_USER` are not exported; an exported value (tests,
+          wrappers) wins over the file. `phase0_inspect.sh` is the phase-0
+          preflight and must work before site.env exists, so it degrades to
+          "(not set)" output instead of failing. Quoted Python heredocs got
+          their site values via env instead of text: `jellyfin_admin.sh` /
+          `library_status.sh` build `JF_PROBE_BASES` / `LS_BASES`
+          (`http://${VM_IP}:8096,http://127.0.0.1:8096`) in the shell and
+          pass them through `sudo env` (localhost-only defaults inside the
+          quoted heredocs); `media_remove.sh` passes `VM_SSH_TARGET`
+          (`${SITE_USER}@${VM_IP}`) to its embedded Python and derives
+          `RD_BASE`/`QB_BASE` from `${VM_IP:-127.0.0.1}`.
+        - **`phase5_compose.yaml`:** all 9 published ports bind
+          `"${VM_IP}:…"` and the Jellyfin discovery URL is
+          `http://${LAN_IP}:8096` (compose variable interpolation — the
+          192.168.122.0/24 FIREWALL_OUTBOUND_SUBNETS and the 192.168.122.1
+          gateway comment stay literal by design). Header documents the
+          interpolation contract. **Because the spec is pushed verbatim into
+          media-vm and `docker compose` runs there, host-side exports alone
+          cannot feed it:** `phase5_apply.sh` now (a) exports
+          `VM_IP LAN_IP LAN_SUBNET` after sourcing site.env (host-side
+          `docker compose config` dry-checks) and (b) writes
+          `/opt/media-stack/.env` (root 0600, via the same staging path as
+          the compose push) with the three values, which both compose v1 and
+          v2 read automatically from the project directory; a read-back
+          mismatch or a non-numeric/empty value aborts before compose starts
+          (an unset variable would interpolate empty → wildcard publish).
+        - **`phase3_config.yaml` / `phase4_config.yaml`:** comment identifiers
+          → `${HOST_NAME}` / `${SITE_HOME}` tokens; the LiteLLM
+          identification headers were de-personalized to site-neutral stable
+          labels (`litellm-proxy/1.0`, `local-agent-stack`,
+          `litellm-proxy-01`) so the file still installs verbatim (the
+          hostname was a label, not a functional value; the header notes a
+          deployer may re-prefix `${HOST_NAME}` at install time).
+        - **`.github/workflows/offline.yml`:** the `/home/USERNAME/Documents`
+          checkout symlink is gone (the three tests that hardcoded it now
+          derive the repo root from `__file__`); the phase8 guardrail runs
+          with `PHASE8_ALLOW_PRE_REWRITE=1` and a comment documents that G7
+          is expected red on a site.env machine until the M4 history rewrite
+          is pushed (CI runs the structural mode, where the flag is a no-op
+          and no structural assertion — e.g. the 9/9 `@sha256:` pins — is
+          weakened).
+        - **Tests (7 suites + README):** every fixture/assertion now derives
+          the VM IP / user / host / LAN IP from `os.environ` with neutral
+          loopback defaults (`test_bz.py` + `test_jf.py` also derive the repo
+          root from `__file__`); no suite reads `/etc/systembuild/site.env`.
+          `test_media_remove.py` sets `VM_IP`/`SITE_USER` explicitly and
+          PATH-shims `ssh` (exit 255) so the password-discovery hop stays
+          hermetic; `test_jf.py`/`test_media_remove.py` set `JF_PROBE_BASES`
+          instead of text-replacing a hardcoded IP. The only remaining
+          literal is `tests/test_phase7_e2e.py`'s negative assertion
+          (`"VM_IP" not in src`, lines 18/597/617) — a leak canary
+          that must keep the literal.
+        - **Guardrails:** the phase-5 ports scan and the fix-57 7359 publish
+          check are now strict structural on the `"${VM_IP}:"` token — a
+          baked-in dotted quad or a wildcard both FAIL.
+        - **Gates:** `bash -n` clean on all 16 touched shell files;
+          `py_compile` clean on the touched tests; PyYAML parse OK on
+          `phase5_compose.yaml`, `phase3_config.yaml`, `phase4_config.yaml`
+          and the workflow; all 22 `tests/test_*.py` suites PASS; guardrails
+          `VERIFY_FAILS=0` for phase3/4/5/6/7 and phase8 (with
+          `PHASE8_ALLOW_PRE_REWRITE=1`; CI structural mode green without
+          it). 3 mutations each caught and restored hash-identical:
+          (1) compose `0.0.0.0:8096` wildcard → ports scan FAIL;
+          (2) compose `VM_IP:7359` dotted quad → ports scan + fix-57
+          FAIL; (3) `jellyfin_admin.sh` probe reverted to the hardcoded tuple
+          → `test_media_remove.py` (structural probe check) + `test_jf.py`
+          (25 FAILs). A 4th probe (dropping `VM_SSH_TARGET` from the
+          `media_remove.sh` env pass) is NOT caught by any current test
+          (the password-discovery hop is never reached in test flows) — it
+          was restored unchanged and noted here as coverage debt.
+    - [x] **P8-M2 batch B3 — doc/env templates de-personalized (offline;
+          2026-12-09).**
+        - `media-assistant.env.example`: every real VM IP → `http://${VM_IP}:…`
+          placeholder; `HOSTNAME` → `${HOST_NAME}`; header added stating the
+          template is public, must stay placeholder-only, and live values come
+          from `/etc/systembuild/site.env` on the host. `127.0.0.1` loopback
+          defaults kept.
+        - `litellm-hermes.env.example` / `vpn.env.example`: `HOSTNAME` →
+          `${HOST_NAME}`; `/etc/systembuild/site.env` sourcing note added;
+          both remain placeholder-only safe templates (no secrets).
+        - `systembuild-backup.service`: comment line 20 `/home/USERNAME/Documents`
+          → `${SITE_HOME}/Documents`; no real path/host remains.
+        - **M4 redaction policy (decision):** the tracked docs
+          (`AGENTS.md`, README/QUICKSTART/OPERATIONS/RESUME,
+          `docs/ARCHITECTURE.md`, `phase5_manual_steps.md`,
+          `PROJECT_MEMORY.md`, `TODO.md`, `phase5_fix50/52_*.md`) are NOT
+          hand-rewritten — they are redacted by the M4
+          `git filter-repo --replace-text` map before publication. `.out`/`.log`
+          run transcripts are untracked and gitignored (verified:
+          `git ls-files '*.out' '*.log'` is empty), so they are never
+          published — do not `git add` them. The manual's live values then
+          come from `/etc/systembuild/site.env`.
+
+
 ## Done (for context)
 
 - [x] Phase 6 — COMPLETE (2026-11-30): Telegram media assistant daemon live; media-assistant.service + media-normalize-sync.timer active; VERIFY_FAILS=0 on apply/diag/guardrail; 88 offline tests pass; Telegram → Hermes → Radarr end-to-end verified.

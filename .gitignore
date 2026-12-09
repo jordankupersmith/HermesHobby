@@ -17,6 +17,24 @@ vpn.env
 id_ed25519*
 known_hosts
 
+# Runtime databases and snapshots (P8-A7). None of these are tracked in this
+# repo: they are produced by the deployed stack (Jellyfin/SQLite DBs, config
+# backups, certificates) and can contain API keys or host material.
+*.db*
+*.sqlite*
+*.tar.gz
+*.crt
+*.p12
+*.bak
+
+# Backup copies of JSON config/state (the live, tracked JSON stays visible).
+# Only *backup* copies are ignored - a plain *.json is not.
+*.json.bak
+*.json.tmp
+*-backup.json
+*-backup-*.json
+*.backup.json
+
 # Python and editor noise
 __pycache__/
 *.pyc

@@ -1,0 +1,57 @@
+# CI — offline test suites only.
+#
+# Everything here is stdlib-only, needs no secrets, no root, no VM, no network:
+# all tests/test_*.py and all five phase*_guardrail_test.sh are
+# non-privileged, standalone and offline (phase7's G16 started passing once
+# fix H2 landed in phase7_diag.sh). The live-VM checks are the V-checks inside
+# phase*_apply.sh and phase*_diag.sh, which run as root on the host only.
+name: offline
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      # Three suites (test_jf.py, test_bz.py, test_rd.py) used to hardcode the
+      # maintainer's canonical checkout path (M2 batch B2: they now derive the
+      # repo root from __file__), and test_rd.py writes its extracted block
+      # into /tmp/opencode/f61 — which does not exist on a runner.
+      - name: Reproduce paths the offline tests assume
+        run: |
+          mkdir -p /tmp/opencode/f61
+
+      - name: Offline Python test suites
+        run: |
+          set -e
+          for t in tests/test_*.py; do
+            echo "== $t =="
+            python3 "$t"
+          done
+
+      - name: Offline (non-root) guardrail tests
+        run: |
+          set -e
+          for g in phase*_guardrail_test.sh; do
+            [ "$g" = "phase8_guardrail_test.sh" ] && continue
+            echo "== $g =="
+            bash "$g"
+          done
+          # phase8's G7 (no LAN/VPN identifier in the tracked tree) is expected
+          # RED on a machine that has a real /etc/systembuild/site.env until
+          # the M4 redaction + history rewrite is pushed — PHASE8_ALLOW_PRE_REWRITE=1
+          # downgrades those hits to warnings (the banner still forbids
+          # publishing/tagging). On a CI runner (no site.env) G7 runs in its
+          # offline STRUCTURAL mode and passes; the flag is a no-op there. The
+          # structural assertions (e.g. the 9/9 @sha256: digest pins in G6)
+          # are NOT weakened by the flag.
+          echo "== phase8_guardrail_test.sh =="
+          PHASE8_ALLOW_PRE_REWRITE=1 bash phase8_guardrail_test.sh

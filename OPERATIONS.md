@@ -612,3 +612,151 @@ git diff --cached --stat
 If G12 fails, do not "fix" the regex. Find the file and remove the secret, then
 rotate the secret, because it was exposed to the working tree and possibly to a
 backup.
+
+## 9. Backup & Restore
+
+**Status:** the scripted backup exists (`phase8_backup.sh` +
+`systembuild-backup.service` / `.timer`, installed by
+`phase8_step1_install.sh`). Its offline gates have run; the live
+`--apply`, the timer and the restore drill have **not** been run against live
+services yet (owner-run, needs sudo — see `phase5_manual_steps.md` Step 11).
+Until the first archive exists, the only backups are the ad-hoc ones listed
+under *Existing manual backups* below.
+
+### 9.1 What is backed up (config and secrets, not media)
+
+Media files under `/data/media` are **not** backed up. They are large,
+re-obtainable, and `/data` is not mounted on the host (the LV is passed through
+to `media-vm`). The planned archive contains:
+
+| Source | Where it lives | Notes |
+| --- | --- | --- |
+| `/data/config` (media-vm) | Jellyfin DB, Radarr, Sonarr, Prowlarr, Lidarr, Bazarr, qBittorrent, Jellyseerr, gluetun | Cache directories excluded. Read over SSH with the deploy key. |
+| `/etc/media-vm/` (host) | deploy key, `known_hosts`, `vpn.env`, qBt password file, CA | Secret-bearing. Archive is 0600. |
+| `/etc/litellm/`, `/etc/hermes/` (host) | LiteLLM and Hermes env files and config | Secret-bearing. |
+| `/opt/media-assistant/` (host) | assistant code and `.env` | Secret-bearing. |
+| `/var/lib/media-assistant/requests.db` (host) | assistant state DB | Copied with SQLite `.backup`, never a raw file copy. |
+| `/var/lib/media-rename/`, `/var/lib/media-research/` (host) | rename maps, research state | |
+| `/var/backups/phase5/` (host) | existing Radarr quality-profile JSON backups | |
+| git bundle of this repo | `git bundle create` of all refs | Captures the exact committed state. |
+
+Archives contain secrets. Never copy one into the repo, a chat, or a commit.
+
+### 9.2 Destination, schedule and retention (planned defaults)
+
+- **Destination:** `BACKUP_DEST`, default `/var/backups/systembuild` on HOSTNAME.
+- **Schedule:** weekly timer, `Persistent=true`, serialized with `flock`.
+- **Retention:** 4 weeks; older archives are pruned by the script.
+- **Permissions:** `umask 077`; archive `0600`; directory `0700`; SHA-256
+  checksum written beside each archive.
+- **Offsite:** automated to the Mac (`BACKUP_MAC`, default
+  `USERNAME@MAC_HOST`, `BACKUP_MAC_DIR=/Users/USERNAME/Documents`): `ssh`
+  precheck, then `scp -o BatchMode=yes` of the archive + `.sha256` after local
+  verification, then a remote `shasum -a 256 -c`. A Mac failure is a backup
+  failure (non-zero exit), so the unit retries hourly. Prerequisites:
+  Remote Login on the Mac + a HOSTNAME key authorized there
+  (`phase5_manual_steps.md` Step 11c). Archives accumulate on the Mac until
+  the owner prunes them.
+
+### 9.3 Commands (planned)
+
+```bash
+sudo bash phase8_backup.sh --plan                         # read-only: what would be copied, sizes, destination
+sudo bash phase8_backup.sh --apply                        # write one archive (alias: --run)
+sudo bash phase8_backup.sh --verify <archive>             # checksum, mode 0600, member list
+sudo bash phase8_backup.sh --restore-check <archive>      # extract to a temp dir and validate (no service touched)
+```
+
+If `phase8_backup.sh` is not installed under `/usr/local/sbin/phase8/` yet
+(`ls /usr/local/sbin/phase8/`), run the installer first — do not substitute
+ad-hoc `tar` commands against `/data/config` in a live session.
+
+### 9.4 Restore drill (procedure)
+
+A restore is a **drill** first: never restore over a live service as a test.
+
+1. Pick the newest archive: `ls -l /var/backups/systembuild/`.
+2. Verify checksum and mode: `sudo bash phase8_backup.sh --verify <archive>`.
+3. Extract to a private temp dir (`mktemp -d /run/systembuild-restore.XXXXXX`,
+   mode 0700). Do not extract into `/data` or `/etc`.
+4. Confirm the required members exist (Jellyfin DB, each *arr config, the
+   assistant DB, `/etc/media-vm/`, the repo bundle).
+5. Run `sqlite3 <copy> 'PRAGMA integrity_check;'` on every DB copy. Expect `ok`.
+6. Run `git bundle verify` on the bundle.
+7. Remove the temp dir: `rm -rf` on the mktemp path only.
+
+**Drill result:** none recorded. No restore has been performed against live
+services. Record the date, archive name, and each step's outcome here before
+claiming a restore works.
+
+### 9.5 Existing manual backups
+
+- `/var/backups/phase5/radarr-qualityprofile-*.json` (host): Radarr profile
+  exports from the phase 5 work.
+- `/data/config/jellyfin-backup-*.tar.gz` (VM): Jellyfin config snapshot taken
+  before the 12.x migration. Keep it until a title plays on the TV (AGENTS.md
+  Rule 1).
+
+## 10. Publishing / Release
+
+The repository is **public**. Every push is a publication.
+
+### 10.1 License
+
+- Code and docs are licensed under **Apache-2.0**: see `LICENSE` (full text)
+  and `NOTICE`.
+- The license covers first-party code and docs only. Deployed container images
+  keep their own licenses.
+
+### 10.2 Pre-push gate (G12)
+
+Before every push:
+
+```bash
+bash phase7_guardrail_test.sh      # G12 must pass; VERIFY_FAILS=0
+git status --short                  # nothing secret-shaped staged
+git diff --cached                   # read the full staged diff, not just the stat
+```
+
+Read `git diff --cached` line by line for LAN identifiers, names, and anything
+secret-shaped that G12's patterns would not catch. If something is wrong, do not
+push. See §8 for the rotation rule when a secret has already been exposed.
+
+### 10.3 Clean-clone check
+
+Prove the committed tree passes without anything from the working tree:
+
+```bash
+git clone /home/USERNAME/Documents/SystemBuild /tmp/opencode/systembuild-clone
+cd /tmp/opencode/systembuild-clone
+for t in tests/test_*.py; do python3 "$t" || echo "FAIL $t"; done
+bash phase5_guardrail_test.sh       # offline
+bash phase7_guardrail_test.sh       # offline
+```
+
+The clone is only a copy of **committed** content. Uncommitted edits in the
+working tree do not appear in it, so commit first. Remove the clone afterwards.
+
+### 10.4 Tag procedure (v1.0.0)
+
+Run only on a final tree where the live checks pass:
+
+1. Live diagnostics on the installed copies, both `VERIFY_FAILS=0`:
+
+   ```bash
+   sudo bash /usr/local/sbin/phase5/phase5_diag.sh
+   sudo bash /usr/local/sbin/phase7/phase7_diag.sh
+   ```
+
+2. Working tree clean and equal to `origin/main`: `git status` and `git log origin/main..main` empty.
+3. Create the annotated tag and push it:
+
+   ```bash
+   git tag -a v1.0.0 -m "SystemBuild v1.0.0"
+   git push origin main --tags
+   ```
+
+4. Update `PROJECT_MEMORY.md` (Phase 8 entry), `TODO.md`, and the README status.
+
+Do not move or re-create a tag once pushed. If a fix is needed after tagging,
+release a new version.
