@@ -15,7 +15,8 @@ Scenarios:
     stalls after 10 min and never reaches downloading)
   * Anti-spam across daemon restart: last_notified_state persisted in SQLite,
     zero duplicate Telegram messages on restart
-  * Split-host: every *_URL is read from the environment; no VM_IP
+  * Split-host: every *_URL is read from the environment; the VM address is
+    never hardcoded in media_assistant.py
   * Public repo: no .env / .key / .pem / .out / .log / host-key file tracked
 
 Run:  python3 tests/test_phase7_e2e.py
@@ -50,6 +51,12 @@ TMDB_DUNE = 438631
 RADARR_ID = 77
 HD_1080P_ID = 4
 TEST_KEY = "test-key-not-real"
+# Negative canary, deliberately assembled from parts: the repo's history
+# redaction rewrites IP literals, so a spelled-out literal here would be
+# rewritten in both media_assistant.py and this check, silently weakening
+# the assertion. Building it at runtime keeps the check meaningful after
+# the rewrite.
+FORBIDDEN_VM = ".".join(("192", "168", "122", "10"))
 URL_KEYS = ["HERMES_URL", "RADARR_URL", "SONARR_URL", "LIDARR_URL",
             "BAZARR_URL", "QBITTORRENT_URL", "JELLYSEERR_URL"]
 
@@ -594,7 +601,7 @@ def test_restart_no_duplicates():
 
 
 def test_split_host_urls_from_env():
-    """Split-host: every *_URL comes from the environment; no VM_IP"""
+    """Split-host: every *_URL comes from the environment; no hardcoded VM IP"""
     section("Split-host portability")
     h = Harness()
     try:
@@ -614,8 +621,8 @@ def test_split_host_urls_from_env():
               repr(info))
 
         src = open(ma.__file__, encoding="utf-8").read()
-        check("media_assistant.py has no VM_IP",
-              "VM_IP" not in src)
+        check("media_assistant.py has no hardcoded VM IP",
+              FORBIDDEN_VM not in src)
         ips = set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", src))
         check("only loopback IP literals in media_assistant.py",
               ips <= {"127.0.0.1"}, repr(sorted(ips)))
