@@ -699,26 +699,13 @@ qBt API key) to that same harvest when Phase 6 starts. Never echo values.
       - Keep the normalizer wait; the combined gate stays exactly-once via `announced_ready` and must not re-announce after restart.
       - **Files:** `media_assistant.py` (`mark_ready`, `bazarr_subtitle_status`, state-machine loop, new `SUBTITLE_GRACE_SECONDS`); `tests/test_media_assistant.py` (pending sub → no notice; Bazarr finished → one notice with final status; never-found + timeout → exactly one notice; restart idempotence); add the key to `media-assistant.env.example` if introduced.
       - **Acceptance:** unit tests cover the cases above; live notice is delayed until subtitle processing ends and is still sent exactly once.
-- [ ] **Unreleased / future-dated title (e.g. *Consumidor Final*, theatrical 2027) — confirm the stack will auto-grab it on release. Do NOT change the automation now.** — added 2026-12-10. **Decision recorded; verification pending (no code change).**
-      - **Already configured:** `phase6/media_assistant.py:606-615` adds a movie with `"monitored": True`, `"minimumAvailability": rec.get("minimumAvailability", "released")`, `"addOptions": {"searchForMovie": True}`, `"rootFolderPath": "/data/media/movies"`, no tags.
-      - **Nothing un-monitors or deletes:** the automation never sets `monitored=false` or deletes a title; only the operator-run `media_remove.sh --file-only` does (`PUT /api/v3/movie/editor`, monitored=false).
-      - **Daily retry exists:** `media-research.timer` (04:00 UTC, `Persistent=yes`) runs a `MoviesSearch` over every movie with `not hasFile and monitored` (`phase5_apply.sh:2038-2051`), with no expiry.
-      - **48 h Telegram expiry is chat-only:** `media_assistant.py:1556-1564` stops only the chat tracking row and does not touch Radarr. `reconcile_expired_movies()` (`media_assistant.py:1597-1662`) still re-announces the title if `hasFile` later becomes true.
-      - **Open risks:**
-        - `minimumAvailability` is forwarded from the Radarr *lookup* record and is not pinned by this project. If the live lookup returns something restrictive for a not-yet-released title, grab timing follows that value.
-        - `radarr_add` uses `results[0]` of the lookup blindly, so a future title sharing a name with an older film can add the wrong one.
-        - The add is refused outright when the library has 0 or more than 1 distinct `qualityProfileId` (`media_assistant.py:559-590, 603-605`). The movie is then never monitored at all.
-        - Jellyseerr is a second add path with its own Radarr defaults, which this repo does not configure.
-        - Radarr's own `RssSync` / `RefreshMovie` tasks are not configured by this repo (defaults; verify live).
-        - No "still waiting" notice reaches the household during a 6–12 month wait.
-      - **Verification checklist (owner-run, read-only; not run yet; `<VM_IP>` placeholders only):**
-        1. Confirm the title exists and is armed: `GET /api/v3/movie` (or lookup by tmdbId) on `<VM_IP>` → `monitored=true`; note `minimumAvailability`, `qualityProfileId`, `hasFile`, `isAvailable`.
-        2. Confirm a single quality profile is inferred: the distinct `qualityProfileId` count across the library is exactly 1.
-        3. Confirm Radarr's scheduled tasks are enabled: `GET /api/v3/system/task` → `RssSync` and `RefreshMovie` are not disabled; note intervals.
-        4. Confirm the daily re-search is live inside the media VM: `systemctl is-active media-research.timer`, and the tail of `/var/log/media-research.log` shows the title among `missing=` ids.
-        5. If the request came through Jellyseerr, check Jellyseerr's Radarr minimum-availability and monitored defaults too.
-        6. Re-check after ~30 days that the entry is still `monitored=true`.
-      - **Expected:** auto-grab on release (monitored never expires + daily MoviesSearch) — pending the six checks above; no code change planned.
+- [ ] **Unreleased / future-dated title (e.g. *Consumidor Final*, theatrical 2027) — make the request addable once TMDB lists it. Do NOT change the automation now.** — added 2026-12-10, corrected 2026-12-10 (live evidence). **Decision recorded; no code change.**
+      - **Status (verified 2026-12-10):** the request was accepted and stored (`media_requests` id=10, movie, `consumidor final`, year 2027, `state=requested`, `radarr_id=NULL`). The Radarr add never happened: journal `WARN Radarr lookup for 'consumidor final' -> 200 (no result)`, i.e. TMDB has no record of the title yet. Nothing is monitored. The stored row is not retried by `media-research`, which only searches movies already in Radarr. When TMDB lists the title, the request must be re-made.
+      - **What would then apply:** once the title is in Radarr with `monitored=true`, the daily `media-research.timer` `MoviesSearch` (`phase5_apply.sh:2038-2051`) and Radarr's own RSS/Refresh tasks grab it. No expiry; nothing auto-unmonitors.
+      - **Open defect — duplicate add:** `radarr_add()` (`media_assistant.py:593-620`) POSTs without first checking `/api/v3/movie` for an existing `tmdbId`, and drops Radarr's error body (`log("warn", "Radarr POST /api/v3/movie %r -> %s", title, st2)`). A re-request of a title already in the library fails silently (evidence: `un novio para mi mujer` returned 400 on row 9, while row 6 / `radarr_id=9` already holds it). The duplicate stays `requested` and expires without explanation. **Status: not started.** Intended fix: look up the library first and reuse the existing `radarrId`; log the validation body tail on non-2xx.
+      - **Open improvement — no-result reply:** when the Radarr lookup returns no result, tell the requester explicitly (e.g. "no está en TMDB todavía") instead of leaving the request looking pending, and/or retry the lookup later. **Status: not started.**
+      - **Owner check:** after re-requesting once TMDB shows the title, run `sudo bash library_status.sh "consumidor final"` and confirm the movie is in Radarr with `monitored=true`.
+      - Decision: no automation change made; three follow-ups recorded (TMDB retry, idempotent add, explicit not-found reply).
 
 ## Phase 8 — DONE (2026-12-10, released as `v1.0.0`)
 
