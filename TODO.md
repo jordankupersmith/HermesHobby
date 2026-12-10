@@ -881,6 +881,28 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
         digest acceptance (tag-only and `@sha256:*` wildcard both caught) and
         the trickplay prune (old string caught) passed and restored.
 
+- [x] **M5 diag repo-resolution under sudo — fixed (offline; 2026-12-10).**
+      `phase8_diag.sh` under `sudo su` + `sudo bash` resolved
+      `repo=/root/Documents/SystemBuild` (`${SUDO_USER:-${USER}}` → `root`,
+      `$HOME=/root`) and D1 failed. site.env is now sourced **before** the repo
+      is resolved (single sourcing, block moved, not duplicated) and
+      `SITE_HOME` wins over `OWNER_HOME`/`$HOME` — but only when it is not the
+      tracked placeholder `/home/USERNAME` (offline example fallback keeps the
+      old fallback). `PHASE8_REPO_DIR` override and the
+      `$SCRIPT_DIR/phase5_apply.sh` local-checkout branch keep priority; D1's
+      failure message now names the override
+      (`PHASE8_REPO_DIR=/home/<user>/Documents/SystemBuild`).
+      - Gates: `bash -n` clean; unprivileged run still works (local-checkout
+        branch); `PHASE8_REPO_DIR` override beats `SITE_HOME`; phase 8
+        guardrail `VERIFY_FAILS=0`; mutation (placeholder guard removed →
+        `/home/USERNAME/Documents/SystemBuild`, D1 fails) caught and restored
+        byte-identical. Before/after proven with `SUDO_USER=root HOME=/root`
+        against a fake site.env: old code → `/root/...` D1 FAIL, new code →
+        owner repo D1 PASS.
+      - Owner follow-up: rerun `sudo bash phase8_step1_install.sh` so the
+        canonical `/usr/local/sbin/phase8/phase8_diag.sh` matches (D7 would
+        flag the drift on the next root run).
+
 - [x] **P8-M2 batch A — site-config refactor of the phase 5 core (offline; 2026-12-09).**
       LAN/VPN identifiers are gone from the three phase 5 core scripts; the real
       values now come from `/etc/systembuild/site.env` (root:root 0600, gitignored).

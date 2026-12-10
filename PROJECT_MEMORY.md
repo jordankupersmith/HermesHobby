@@ -420,4 +420,21 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
 
 - **M3 rename — DONE (2026-12-09).** The GitHub repository was renamed `hermes_agent` → **`jordankupersmith/HermesHobby`**; `origin` points at the new URL and the docs' clone URLs were updated in the same change. Deliberate historical mentions of the old name remain in `phase5_manual_steps.md` (the D3 check's explanation) — they are records, not live URLs.
 - **M5 live-run regressions fixed (2026-12-10, offline).** Four post-apply issues from the M5 live convergence: (1) `phase8_backup.sh` `SITE_ENV` is now overridable and the test points it at a nonexistent path so a production `site.env` cannot leak `VM_IP`/`SITE_USER` into a test run; (2) `phase7_diag.sh` accepts the Bazarr 1.5.6 tag OR its exact pinned digest (`lscr.io/linuxserver/bazarr@sha256:047222…aa5a`, no wildcard); (3) `phase8_step1_install.sh` installs `phase8_diag.sh`, `phase8_guardrail_test.sh` and `phase8_site_env.sh` (0755) and `bash -n`s every `.sh` in `FILES` — the M5 run had hit "No such file" for the installed diag; (4) `phase5_diag.sh` S11 prunes the `.trickplay` directory itself (Jellyfin cache) in the no-space find; real library paths still fail and the phase-5 guardrail string was updated in lockstep. Gates: both suites PASS, phase 5/7/8 guardrails `VERIFY_FAILS=0`, mutations on the Bazarr pattern (both directions) and the trickplay prune caught and restored.
+- **M5 diag repo-resolution fix (2026-12-10, offline).** `phase8_diag.sh` run as
+  root via `sudo su` → `sudo bash /usr/local/sbin/phase8/phase8_diag.sh`
+  resolved `repo=/root/Documents/SystemBuild` (D1 failed) because
+  `${SUDO_USER:-${USER}}` is `root` and `$HOME=/root`. The site.env block is now
+  sourced **before** the repo is resolved and `SITE_HOME` (the owner's real
+  home) wins over the passwd/`$HOME` fallback — except when it is the tracked
+  placeholder `/home/USERNAME` (offline example fallback, which keeps the
+  `OWNER_HOME`/`$HOME` fallback). `PHASE8_REPO_DIR` override and the
+  local-checkout (`$SCRIPT_DIR/phase5_apply.sh`) branch are unchanged and keep
+  priority; D1's failure message now names the override
+  (`PHASE8_REPO_DIR=/home/<user>/Documents/SystemBuild`). Gates: `bash -n`
+  clean; unprivileged run resolves the repo; `PHASE8_REPO_DIR` override wins
+  over `SITE_HOME`; phase 8 guardrail `VERIFY_FAILS=0`; mutation (placeholder
+  guard removed → `/home/USERNAME/Documents/SystemBuild`, D1 fails) caught and
+  restored byte-identical. **The installed canonical copy
+  `/usr/local/sbin/phase8/phase8_diag.sh` now drifts until the owner reruns
+  `sudo bash phase8_step1_install.sh`.**
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

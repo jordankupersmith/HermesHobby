@@ -31,23 +31,17 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -n "${PHASE8_REPO_DIR:-}" ] && [ -f "$PHASE8_REPO_DIR/phase5_apply.sh" ]; then
-    REPO_DIR="$PHASE8_REPO_DIR"
-elif [ -f "$SCRIPT_DIR/phase5_apply.sh" ]; then
-    REPO_DIR="$SCRIPT_DIR"
-else
-    OWNER="${SUDO_USER:-${USER:-}}"
-    OWNER_HOME="$(getent passwd "$OWNER" 2>/dev/null | cut -d: -f6)"
-    REPO_DIR="${OWNER_HOME:-$HOME}/Documents/SystemBuild"
-fi
 
 BACKUP_DEST="${BACKUP_DEST:-/var/backups/systembuild}"
 PASS_FILE="${BACKUP_PASSPHRASE_FILE:-/etc/systembuild/backup.passphrase}"
 # ---- site config (M2 batch B) ------------------------------------------------
-# This diag is READ-ONLY and often runs WITHOUT root: when
-# /etc/systembuild/site.env is unreadable it falls back to the tracked
-# placeholder-only site.env.example next to this script; D8 (Mac offsite probe)
-# then simply SKIPs on the unreachable placeholder host.
+# Sourced BEFORE the repo is resolved: under `sudo su` + `sudo bash`, both
+# ${SUDO_USER:-${USER}} and $HOME point at root, so the repo used to resolve
+# to /root/Documents/SystemBuild and D1 failed. The owner's home comes from
+# SITE_HOME in site.env. This diag is READ-ONLY and often runs WITHOUT root:
+# when /etc/systembuild/site.env is unreadable it falls back to the tracked
+# placeholder-only site.env.example next to this script; D8 (Mac offsite
+# probe) then simply SKIPs on the unreachable placeholder host.
 SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
 if [ ! -r "$SITE_ENV" ] && [ -r "$SCRIPT_DIR/site.env.example" ]; then
     SITE_ENV="$SCRIPT_DIR/site.env.example"
@@ -65,6 +59,25 @@ RPO_DAYS="${RPO_DAYS:-7}"
 OUTDIR="${OUTDIR:-/tmp/opencode}"
 CANON_DIR="${CANON_DIR:-/usr/local/sbin/phase8}"
 UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
+
+# ---- repo resolution ---------------------------------------------------------
+# 1) PHASE8_REPO_DIR override, 2) a local checkout (script run from the repo
+# itself), 3) SITE_HOME from site.env — but only when it is NOT the tracked
+# placeholder /home/USERNAME (offline example fallback) — then the invoking
+# user's passwd home, then $HOME.
+if [ -n "${PHASE8_REPO_DIR:-}" ] && [ -f "$PHASE8_REPO_DIR/phase5_apply.sh" ]; then
+    REPO_DIR="$PHASE8_REPO_DIR"
+elif [ -f "$SCRIPT_DIR/phase5_apply.sh" ]; then
+    REPO_DIR="$SCRIPT_DIR"
+else
+    OWNER="${SUDO_USER:-${USER:-}}"
+    OWNER_HOME="$(getent passwd "$OWNER" 2>/dev/null | cut -d: -f6)"
+    SITE_HOME_REAL="${SITE_HOME:-}"
+    if [ "$SITE_HOME_REAL" = "/home/USERNAME" ]; then
+        SITE_HOME_REAL=""   # placeholder from site.env.example — not a real home
+    fi
+    REPO_DIR="${SITE_HOME_REAL:-${OWNER_HOME:-$HOME}}/Documents/SystemBuild"
+fi
 
 FAILS=0
 WARNS=0
@@ -90,7 +103,7 @@ echo "  user=$(id -un) uid=$(id -u) repo=$REPO_DIR"
 # ---------------------------------------------------------------- D1–D4 repo
 GIT=(git -c "safe.directory=$REPO_DIR" -C "$REPO_DIR")
 if ! "${GIT[@]}" rev-parse --git-dir >/dev/null 2>&1; then
-    fail "D1 $REPO_DIR is not readable as a git repository (check ownership / safe.directory)"
+    fail "D1 $REPO_DIR is not readable as a git repository (check ownership / safe.directory); override with: PHASE8_REPO_DIR=/home/<user>/Documents/SystemBuild"
     fail "D2 cannot evaluate push state without the repository"
     fail "D4 cannot evaluate LICENSE tracking without the repository"
 else
