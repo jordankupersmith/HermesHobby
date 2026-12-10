@@ -8,8 +8,9 @@
 # SAFETY:
 #   * Prints NO secret values — API_SERVER_KEY / LITELLM master key are read
 #     from the (600, root-readable) env files and used ONLY inside curl
-#     headers. HTTP response bodies are written to /tmp and only status
-#     codes / booleans are echoed.
+#     headers. HTTP response bodies are written to a PRIVATE per-run temp
+#     dir (0700, removed on exit) and only status codes / booleans are
+#     echoed.
 #   * Modifies NOTHING on the host: only systemctl is-* queries, ss, journal,
 #     and local HTTP requests to 127.0.0.1:8642 / 9119 / 4000.
 #
@@ -30,13 +31,31 @@ set -u
 
 HERMES_ENV=/etc/hermes/hermes.env
 LITELLM_ENV=/etc/litellm/litellm.env
-OUTDIR=/tmp/opencode
-mkdir -p "$OUTDIR"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: run as root: sudo bash $0" >&2
     exit 1
 fi
+
+# The probe payloads written below (p4_health.json, p4_models.json,
+# p4_chat.json, p4_sessions.json, p4_litellm_models.json) carry
+# credential-bearing service responses, so they must never land in a shared,
+# world-traversable scratch dir: /tmp/opencode is 0775 and left every file
+# world-readable after each run (and made phase8_diag.sh check D6 permanently
+# red, because phase7_apply.sh V5 re-runs this very script). Same pattern as
+# fix H2 in phase7_diag.sh: OUTDIR is a private mktemp -d dir (0700 by
+# construction; umask 077 keeps every file inside it 600) that the EXIT trap
+# removes. The old fixed /tmp/opencode path is gone on purpose.
+umask 077
+OUTDIR="$(mktemp -d /run/systembuild-diag.XXXXXX 2>/dev/null || true)"
+[ -n "$OUTDIR" ] || OUTDIR="$(mktemp -d /tmp/systembuild-diag.XXXXXX 2>/dev/null || true)"
+if [ -z "$OUTDIR" ]; then
+    echo "ERROR: mktemp -d failed — refusing to write probe output into any shared dir" >&2
+    exit 1
+fi
+trap 'rm -rf "$OUTDIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 FAILS=0
 pass() { echo "  [PASS] $*"; }

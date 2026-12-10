@@ -137,7 +137,7 @@ Live Quota Snapshot (`usage.sh`): `5h=5.0%`, `weekly=4.0%`, `monthly=26.0%` (`22
 - [x] **Phase 1**: Host Hardening (SSH bound to `HOST_LAN_IP` + `127.0.0.1`, UFW on Wired LAN) & Storage Provisioning (90G `media` LV created, unformatted/unmounted) — Applied 2026-11-07, verified via `phase1.out`
 - [x] **Phase 2**: User Isolation (`litellm`, `hermes`, `mediabot`), permissions & comment-only `600` `.env` skeletons — Applied 2026-11-07, verified via `phase2.out`
 - [x] **Phase 3**: LiteLLM Proxy Setup & Guardrail Verification — Applied 2026-11-08 (re-apply after model-ID refresh); live smoke 3/3 PASS (allowed model completes via `glm-5.3-flash`, `gpt-5` rejected, `/v1/models` lists exactly the new trio); guardrail G1–G11 11/11 PASS on both PyYAML and bash-fallback paths (offline); verified via `phase3.out`
-- [x] **Phase 4**: Nous Hermes Agent Setup — Applied 2026-11-08; live smoke S1–S10 ALL PASS (S8 note is the expected headless-404): all 3 services active, strictly loopback listeners on 4000/8642/9119, api auth gate rejects garbage bearer (401×2), `/v1/models` verifies `API_SERVER_KEY`, real chat completion Hermes→LiteLLM→OpenCode Go on `glm-5.3-flash` (200), per-user session store lists sessions, journals clean; apply `VERIFY_FAILS=0` (V1–V10); guardrail 66 checks rc=0; verified via `phase4.out` + diag output
+- [x] **Phase 4**: Nous Hermes Agent Setup — Applied 2026-11-08; live smoke S1–S10 ALL PASS (S8 note is the expected headless-404): all 3 services active, strictly loopback listeners on 4000/8642/9119, api auth gate rejects garbage bearer (401×2), `/v1/models` verifies `API_SERVER_KEY`, real chat completion Hermes→LiteLLM→OpenCode Go on `glm-5.3-flash` (200), per-user session store lists sessions, journals clean; apply `VERIFY_FAILS=0` (V1–V10); guardrail 69 checks rc=0 (was 66 before fix 94 added G12); verified via `phase4.out` + diag output
 - [x] **Phase 5**: KVM/libvirt VM (`media-vm`) & Media Stack Deployment + Torrent Firewall Kill-Switch — **LIVE 2026-11-15**: fix-56 copies installed to `/usr/local/sbin/phase5/`, guardrail `VERIFY_FAILS=0` (source + installed copy, G19 present), apply `VERIFY_FAILS=0` (V4 now asserts the on-disk qBt listen port), diag `VERIFY_FAILS=0` with S3 `Session\Port=37686` + `numeric (37686)` + `LISTENs on 37686 inside gluetun's netns (0x9336)`, S7 `37686` ufw/DOCKER-USER rows with the stale `51413` DOCKER-USER rows pruned; **AirVPN forwarded-port test-open = passed** (TCP + UDP rows open) for reservation `37686` on device `torrent`. Remaining: family-device CA import + Jellyseerr first-run wiring (Phase 6 surface, not a Phase 5 gate) — the full owner/family runbook now lives in manual **Step 10** (10a–10h: download client + indexers + qBt password + categories + hardlink proof, CA install per platform, Jellyfin/Jellyseerr users and permissions, 12.4 upgrade + mandatory scan, deferred Sonarr/Bazarr/Lidarr/peer-check/Connect hook). **2026-11-18 fix 58 LIVE:** Jellyfin is on `12.4` (server reports `12.4.0`) after a backed-up `10.10.6 → 10.10.7 → 12.4` migration; apply `VERIFY_FAILS=0`, diag `VERIFY_FAILS=0`; see **§2a version-pairing invariant** before any future playback debugging.
 - [x] **Phase 6**: Python Telegram Front-Door & Media Extraction Pipeline (`/opt/media-assistant`) — LIVE 2026-11-30 (apply + diag + guardrail VERIFY_FAILS=0, media-assistant active, normalizer sync timer active, Telegram → Hermes → Radarr end-to-end verified with "A Poet" radarrId=5). Hermes uses `beam-free` ($0) with auto-fallback to `glm-5.3-flash`; 88 offline tests in `tests/test_media_assistant.py`.
 - [x] **Phase 7**: End-to-End Integration Testing & Operational Runbook — DONE 2026-11-30 (P7-1 offline E2E suite, P7-2 `phase7_diag.sh` S1–S11, P7-3 `*.env.example` templates + `OPERATIONS.md`; guardrail G0–G12). Live run **GREEN 2026-12-02** (apply + diag `VERIFY_FAILS=0`). See "Phase 7 Artifacts" below.
@@ -197,7 +197,7 @@ Live Quota Snapshot (`usage.sh`): `5h=5.0%`, `weekly=4.0%`, `monthly=26.0%` (`22
   - Execution of the refresh (2026-11-08): dispatch on `opencode-go/glm-5.3-flash#low` (T1 — unchanged under `downgrade_1_tier`; the previously gated `exhausted_free_only` window reset overnight), agent-verified, user-applied, smoke 3/3 PASS.
 
 ### Phase 4 Applied State (verified)
-- Applied 2026-11-08 by root (apply limit 4 final: `VERIFY_FAILS=0`); live smoke S1–S10 ALL PASS (`VERIFY_FAILS=0`), user-pasted output on record. Artifacts: `phase4_apply.sh` (root-only, idempotent), `phase4_config.yaml` (installs verbatim to `/var/lib/hermes/config.yaml`, 600 hermes:hermes — runtime edit drift caught on re-apply), `phase4_guardrail_test.sh` (offline G0–G11, 66 checks), `phase4_diag.sh` (live smoke S1–S10, receipts in `/tmp/opencode/p4_*.json`), `phase4.out` (log).
+- Applied 2026-11-08 by root (apply limit 4 final: `VERIFY_FAILS=0`); live smoke S1–S10 ALL PASS (`VERIFY_FAILS=0`), user-pasted output on record. Artifacts: `phase4_apply.sh` (root-only, idempotent), `phase4_config.yaml` (installs verbatim to `/var/lib/hermes/config.yaml`, 600 hermes:hermes — runtime edit drift caught on re-apply), `phase4_guardrail_test.sh` (offline G0–G12, 69 checks), `phase4_diag.sh` (live smoke S1–S10, receipts in a private `mktemp -d` dir since fix 94 — the old `/tmp/opencode/p4_*.json` path is gone), `phase4.out` (log).
 - **Pinned reference (integrity of record)**: tag `v0.23.0` → tag object `df1774294af26285ae758c6114f3f2f60e2a602d` (UNSIGNED — tag objects aren't signed, so the release-manifest digest is the integrity reference, not a signature) → commit `2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19`; release manifest SHA256 `456e66358123b34c77759f453658fd5d5fa1fb07a26c7969ba7707840a9296b4`. Clone at `/opt/hermes/src` fail-closes on commit mismatch; `gitr` helper runs read-only git as `hermes` (avoids "dubious ownership").
 - **Install method — uv ONLY (uv==0.13.7 pinned), NOT pip**: the tag's `[tool.uv] override-dependencies` replaces transitive `browser-harness==0.1.13`'s `pillow==12.3.0` with direct core pin `Pillow==13.0.0` (CVE set GHSA-8g5g-8vmr-9782 et al.). pip has no override mechanism and fails hard: `ResolutionImpossible: Cannot install None, hermes-agent and hermes-agent[ddgs]==0.0.0` (locally reproduced). Sync command: `uv sync --locked --extra ddgs --extra sms` (`--locked` fail-closes if pyproject ≠ uv.lock); uv env vars `UV_PROJECT_ENVIRONMENT=$VENV`, `UV_PYTHON_DOWNLOADS=never`, `UV_PYTHON_PREFERENCE=only-system` pin the interpreter to host python 3.14.4 (matches `requires-python ">=3.11,<3.15"`).
 - **aiohttp finding (live-diagnosed 2026-11-08)**: the api_server platform adapter is **aiohttp-based and aiohttp is NOT a core dependency** at v0.23.0 — symptom was `WARNING gateway.run: API Server: aiohttp not installed` → `No adapter available for api_server` → **no listener on 8642** (journal evidence; diag S2 FAIL, S3–S7 HTTP 000). Fix: extras `--extra sms`, which by this tag's own pyproject is a **single-dep extra `sms = ["aiohttp==3.14.5"]`** (hash-locked in uv.lock). The SMS channel itself stays INERT — platform enablement is config/env-driven, not extras-driven. Whole messaging extras (telegram/discord/slack — full stacks) were rejected on principle for this.
@@ -437,4 +437,33 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
   restored byte-identical. **The installed canonical copy
   `/usr/local/sbin/phase8/phase8_diag.sh` now drifts until the owner reruns
   `sudo bash phase8_step1_install.sh`.**
+- **2026-12-10 FIX 94 — `phase4_diag.sh` wrote its credential-bearing probe
+  payloads into the shared `/tmp/opencode`, which is why `phase8_diag.sh`
+  check D6 was permanently red.** The Phase 4 live smoke wrote
+  `p4_health.json`, `p4_models.json`, `p4_chat.json`, `p4_sessions.json`
+  and `p4_litellm_models.json` into a **fixed** `OUTDIR=/tmp/opencode` — a
+  0775, world-traversable scratch dir owned by the login user, so every
+  payload (a `Bearer`-authenticated `/v1/models` list, a chat-completion
+  body, a `/api/sessions` dump) survived each run world-readable.
+  **D6 was right and the writer was wrong:** `phase8_diag.sh` D6 flags
+  `p*.json` / `*secret*` file **names** in that dir, and `phase7_apply.sh`
+  V5 re-runs the working-tree `phase4_diag.sh`, so every full audit
+  re-created exactly the files D6 then flagged — a self-inflicted,
+  permanently-red check. **Fix (same pattern as fix H2 in `phase7_diag.sh`):**
+  `phase4_diag.sh` now sets `umask 077` and builds `OUTDIR` with
+  `mktemp -d` (0700 by construction; `/run/systembuild-diag.XXXXXX` first,
+  `/tmp/systembuild-diag.XXXXXX` as fallback), **refuses to write into any
+  shared dir if `mktemp -d` fails**, and removes the dir with an
+  `EXIT` trap (INT/TERM chain into `exit` so the trap fires once). The
+  root check now runs **before** the block, so a non-root run creates
+  nothing at all. No verdict logic, threshold, curl call or
+  `VERIFY_FAILS` accounting changed. **Guardrail:** `phase4_guardrail_test.sh`
+  **G12** — `G-DIAG1` (OUTDIR built with `mktemp -d`), `G-DIAG2` (EXIT-trap
+  cleanup present), `G-DIAG3` (the shared `OUTDIR=/tmp/opencode` path is
+  gone). Mutation-tested 3/3 (each assertion broken deliberately, caught,
+  file restored byte-identical). Gates: `bash -n` clean; phase 4/7/8
+  guardrails `VERIFY_FAILS=0`; a non-root run still exits 1 with the root
+  error. **Owner-run:** the live apply of this change (and the one-time
+  deletion of the pre-fix `/tmp/opencode/p4_*.json` files) is pending —
+  see TODO.md.
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

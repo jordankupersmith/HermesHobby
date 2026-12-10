@@ -315,6 +315,37 @@ grep -Fq 'ddgs==9.16.0' "$CFG" \
     || note "ddgs version not documented in config header (extra carries the pin)"
 
 # ======================================================================
+section "G12 — diag probe payloads must land in a PRIVATE temp dir"
+# The Phase 4 diag writes credential-bearing probe JSON (p4_health.json,
+# p4_models.json, p4_chat.json, p4_sessions.json, p4_litellm_models.json).
+# The old fixed OUTDIR was /tmp/opencode — a 0775, world-traversable
+# scratch dir — so every payload stayed world-readable after each run, and
+# phase8_diag.sh check D6 was permanently red (phase7_apply.sh V5 re-runs
+# phase4_diag.sh, which recreated exactly the files D6 flags). Same class
+# as fix H2 in phase7_diag.sh: a private mktemp -d dir removed by an EXIT
+# trap. Static and offline: it greps the script, touches no secret value.
+DIAG="$SCRIPT_DIR/phase4_diag.sh"
+if [ ! -f "$DIAG" ]; then
+    fail "G-DIAG0 phase4_diag.sh exists ($DIAG)"
+else
+    if grep -Fq 'OUTDIR="$(mktemp -d' "$DIAG"; then
+        pass "G-DIAG1 phase4_diag.sh builds OUTDIR with mktemp -d (private dir, never a fixed shared path)"
+    else
+        fail "G-DIAG1 phase4_diag.sh does not build OUTDIR with mktemp -d"
+    fi
+    if grep -Fq "trap 'rm -rf \"\$OUTDIR\"' EXIT" "$DIAG"; then
+        pass "G-DIAG2 phase4_diag.sh removes the private OUTDIR with an EXIT trap"
+    else
+        fail "G-DIAG2 phase4_diag.sh has no EXIT-trap cleanup for \$OUTDIR"
+    fi
+    if grep -Fq 'OUTDIR=/tmp/opencode' "$DIAG"; then
+        fail "G-DIAG3 phase4_diag.sh still writes probe payloads into the shared /tmp/opencode"
+    else
+        pass "G-DIAG3 phase4_diag.sh no longer references the shared /tmp/opencode OUTDIR"
+    fi
+fi
+
+# ======================================================================
 echo
 echo "=============================================================="
 echo "=== Phase 4 guardrail test complete ==="

@@ -766,6 +766,29 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       phases are next touched; note that a repo-wide static ban would fail
       today, which is why G17/G43 scope only the files fixed here.
 
+- [ ] **FIX 94 follow-up — one-time deletion of the pre-fix
+      `/tmp/opencode/p4_*.json` files, then D6 stays green.**
+      - **Owner action (once):** the five probe payloads written by the
+        pre-fix `phase4_diag.sh` (`p4_health.json`, `p4_models.json`,
+        `p4_chat.json`, `p4_sessions.json`, `p4_litellm_models.json`) were
+        left world-readable in the shared `/tmp/opencode` (0775) after every
+        run. **The owner has already deleted the current five.** If any
+        other host or an older run still has them, delete them once —
+        `rm -f /tmp/opencode/p4_*.json` — and never publish them.
+      - **Why it mattered:** `phase8_diag.sh` check D6 flags `p*.json` /
+        `*secret*` file **names** in `/tmp/opencode`, and `phase7_apply.sh`
+        V5 re-runs the working-tree `phase4_diag.sh` — so every full audit
+        re-created exactly the files D6 flagged. D6 was right; the writer
+        was wrong.
+      - **Fixed (2026-12-10, offline):** `phase4_diag.sh` now writes its
+        probe payloads into a private `umask 077` + `mktemp -d` dir
+        (0700) that an `EXIT` trap removes — the same pattern as fix H2 in
+        `phase7_diag.sh`. Guardrail `phase4_guardrail_test.sh` **G12**
+        (`G-DIAG1`/`G-DIAG2`/`G-DIAG3`), mutation-tested 3/3.
+      - **Expected after the next live apply:** D6 stays green, because
+        nothing recreates `p4_*.json` in the shared dir any more. The live
+        apply of the change is owner-run.
+
 - [x] **P8-C1 — scripted encrypted weekly backup (offline; live steps owner-run).**
       - **New files:** `phase8_backup.sh`, `systembuild-backup.service`,
         `systembuild-backup.timer`, `phase8_step1_install.sh`.
