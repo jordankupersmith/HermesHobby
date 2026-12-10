@@ -48,7 +48,9 @@ umask 077
 # ------------------------------------------------------------------ defaults
 # Optional site-config layer (Phase 8 M2): real operational constants move to
 # /etc/systembuild/site.env (root-only). Absent → built-in defaults still work.
-SITE_ENV="/etc/systembuild/site.env"
+# Overridable so tests (tests/test_phase8_backup.py) can point it at a
+# nonexistent path — a production site.env must never leak into a test run.
+SITE_ENV="${SITE_ENV:-/etc/systembuild/site.env}"
 if [ -r "$SITE_ENV" ]; then
     # shellcheck disable=SC1090
     . "$SITE_ENV"

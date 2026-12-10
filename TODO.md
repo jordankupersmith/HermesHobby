@@ -860,6 +860,27 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
         (G23/G24 pass). No assertion was weakened.
       - Manual: `phase5_manual_steps.md` Step 12.
 
+- [x] **M5 live-run regressions — fixed (offline; 2026-12-10).** Four issues
+      found during the M5 live convergence run:
+      - `phase8_backup.sh` sourced the hardcoded `/etc/systembuild/site.env`,
+        letting production values override the test's fake `VM_IP`/`SITE_USER`;
+        it is now overridable (`SITE_ENV="${SITE_ENV:-…}"`) and
+        `tests/test_phase8_backup.py` points `SITE_ENV` at a nonexistent path.
+      - `phase7_diag.sh` Bazarr image check accepted only `*bazarr:1.5.6`; it
+        now also accepts that tag's exact digest pin
+        (`sha256:047222…aa5a`) — no wildcard digest.
+      - `phase8_step1_install.sh` now installs `phase8_diag.sh`,
+        `phase8_guardrail_test.sh` and `phase8_site_env.sh` (0755) alongside
+        `phase8_backup.sh`, and `bash -n`s every `.sh` in `FILES`.
+      - `phase5_diag.sh` S11 no-space find prunes the `.trickplay` directory
+        itself (Jellyfin cache), not just its subtree; real library paths
+        with spaces still FAIL. `phase5_guardrail_test.sh` assertion updated
+        in lockstep.
+      - Gates: `bash -n` clean; both offline suites PASS (11 + 102 checks);
+        phase 5/7/8 guardrails `VERIFY_FAILS=0`; mutation tests on the Bazarr
+        digest acceptance (tag-only and `@sha256:*` wildcard both caught) and
+        the trickplay prune (old string caught) passed and restored.
+
 - [x] **P8-M2 batch A — site-config refactor of the phase 5 core (offline; 2026-12-09).**
       LAN/VPN identifiers are gone from the three phase 5 core scripts; the real
       values now come from `/etc/systembuild/site.env` (root:root 0600, gitignored).

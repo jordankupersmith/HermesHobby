@@ -230,6 +230,10 @@ class Phase8BackupTests(unittest.TestCase):
             "BACKUP_MAC_DIR": MAC_DIR_REAL,
             "BACKUP_MAC_TIMEOUT": "5",
             "RETENTION_DAYS": "28",
+            # Point the optional site-config layer at a nonexistent file so a
+            # real /etc/systembuild/site.env never overrides the test's
+            # VM_IP / VM_SSH_USER (fake ssh would see the wrong target).
+            "SITE_ENV": os.path.join(self.tmpd, "no-site.env"),
             "FAKE_ROOT": self.fake,
             "FAKE_VM_HOST": VM_HOST,
             "FAKE_MAC_HOST": MAC_HOST,

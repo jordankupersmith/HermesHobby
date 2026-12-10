@@ -950,9 +950,10 @@ MRKEYEOF
         || fail "media-rename.timer is-active='${MRNT:-absent}' is-enabled='${MRNE:-absent}' (want active + enabled)"
     # no-space policy: no library path under /data/media/movies may contain a
     # space. Jellyfin's own <video>.trickplay/ cache holds "320 - 10x10" folders;
-    # those are not library paths, so the subtree below them is pruned. The
-    # remote find reports its own exit code: an unreadable tree is a FAIL.
-    SPCRAW="$(vmrun "sudo find /data/media/movies -path '*.trickplay/*' -prune -o -name '* *' -print; echo \"FIND_RC=\$?\"")"
+    # those are not library paths (and the .trickplay dir itself never is), so
+    # the .trickplay directory AND its subtree are pruned. The remote find
+    # reports its own exit code: an unreadable tree is a FAIL.
+    SPCRAW="$(vmrun "sudo find /data/media/movies -name '*.trickplay' -prune -o -name '* *' -print; echo \"FIND_RC=\$?\"")"
     SPCRC="$(printf '%s\n' "$SPCRAW" | sed -n 's/^FIND_RC=//p')"
     SPCL="$(printf '%s\n' "$SPCRAW" | grep -v '^FIND_RC=' | grep -v '^$' || true)"
     if [ "$SPCRC" != "0" ]; then

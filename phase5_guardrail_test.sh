@@ -2982,7 +2982,7 @@ else
 fi
 # 8. the diag S11 no-space check and the phase7 S1 unit list
 if [ -f "$DIAG" ]; then
-    grep -Fq "sudo find /data/media/movies -path '*.trickplay/*' -prune -o -name '* *' -print" "$DIAG" \
+    grep -Fq "sudo find /data/media/movies -name '*.trickplay' -prune -o -name '* *' -print" "$DIAG" \
         && grep -Fq '[ "$MRNS" = "root:root 700" ]' "$DIAG" \
         && grep -Fq '[ "$MRNT" = "active" ] && [ "$MRNE" = "enabled" ]' "$DIAG" \
         && grep -Fq '[ "$SPCRC" != "0" ]' "$DIAG" \

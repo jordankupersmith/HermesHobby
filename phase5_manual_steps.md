@@ -2635,7 +2635,10 @@ wired by `phase8_step1_install.sh` to `systembuild-backup.service` /
 ```bash
 cd /home/USERNAME/Documents/SystemBuild
 sudo bash phase8_step1_install.sh
-# installs: /usr/local/sbin/phase8/phase8_backup.sh (0755 root:root)
+# installs: /usr/local/sbin/phase8/phase8_backup.sh          (0755 root:root)
+#           /usr/local/sbin/phase8/phase8_diag.sh            (0755 root:root)
+#           /usr/local/sbin/phase8/phase8_guardrail_test.sh  (0755 root:root)
+#           /usr/local/sbin/phase8/phase8_site_env.sh        (0755 root:root)
 #           /etc/systemd/system/systembuild-backup.{service,timer} (0644)
 #           /etc/systembuild/           (0700 root:root)
 #           /var/backups/systembuild/   (0700 root:root)

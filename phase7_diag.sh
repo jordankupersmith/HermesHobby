@@ -736,8 +736,11 @@ fi
 if [ "$SSH_UP" -eq 1 ]; then
     BZ_IMG="$(vmrun "sudo docker inspect -f '{{.Config.Image}}' bazarr 2>/dev/null" 2>/dev/null)"
     case "$BZ_IMG" in
-        *bazarr:1.5.6) pass "Bazarr image $BZ_IMG (1.5.6 pin — OpenSubtitles.com gate)" ;;
-        *)             fail "Bazarr image '${BZ_IMG:-absent}' (want 1.5.6)" ;;
+        # Pin of record: the 1.5.6 tag OR that exact tag's digest (live pull
+        # resolves the tag to a digest pin). Anything else is a drift.
+        *bazarr:1.5.6|*bazarr@sha256:047222423d6d8556a88581b189175bec57f286f120b52ba29c0390fe6babaa5a)
+            pass "Bazarr image $BZ_IMG (1.5.6 pin — OpenSubtitles.com gate)" ;;
+        *)             fail "Bazarr image '${BZ_IMG:-absent}' (want bazarr:1.5.6 or its pinned digest sha256:047222…aa5a)" ;;
     esac
 else
     note "Bazarr image pin check skipped (SSH down)"

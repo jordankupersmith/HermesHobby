@@ -10,7 +10,8 @@
 #   1. refuses to run unless euid == 0
 #   2. refuses symlinked / missing / non-regular source files
 #   3. syntax-checks the bash artifact BEFORE it becomes root-executable
-#   4. creates /usr/local/sbin/phase8 (0755 root:root), installs phase8_backup.sh
+#   4. creates /usr/local/sbin/phase8 (0755 root:root), installs phase8_backup.sh,
+#      phase8_diag.sh, phase8_guardrail_test.sh and phase8_site_env.sh
 #   5. installs systembuild-backup.service/.timer into /etc/systemd/system (0644)
 #   6. creates /etc/systembuild (0700 root:root)
 #      - NEVER overwrites an existing passphrase file
@@ -63,6 +64,9 @@ SANDBOX=0
 # file:mode — mode is enforced on the destination
 FILES=(
   "phase8_backup.sh:0755"
+  "phase8_diag.sh:0755"
+  "phase8_guardrail_test.sh:0755"
+  "phase8_site_env.sh:0755"
 )
 UNITS=(
   "systembuild-backup.service:0644"
@@ -129,11 +133,17 @@ info "[ok] destination paths safe (no symlinks)"
 echo
 
 # ------------------------------------------- 3. syntax gate (pre-install)
-for f in phase8_backup.sh; do
-    if ! bash -n "$SRC_DIR/$f"; then
-        die "bash syntax error in $f — NOT installing anything"
-    fi
-    info "[ok] bash -n: $f"
+# bash -n EVERY .sh in FILES before any of them becomes root-executable.
+for entry in "${FILES[@]}"; do
+    f="${entry%%:*}"
+    case "$f" in
+        *.sh)
+            if ! bash -n "$SRC_DIR/$f"; then
+                die "bash syntax error in $f — NOT installing anything"
+            fi
+            info "[ok] bash -n: $f"
+            ;;
+    esac
 done
 if ! grep -q 'umask 077' "$SRC_DIR/phase8_backup.sh" \
    || ! grep -q -- '--symmetric --cipher-algo AES256' "$SRC_DIR/phase8_backup.sh" \
