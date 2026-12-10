@@ -467,4 +467,23 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
   error. **Owner-run:** the live apply of this change (and the one-time
   deletion of the pre-fix `/tmp/opencode/p4_*.json` files) is pending —
   see TODO.md.
+- **2026-12-10 FIX 95 — tests must never write into the working tree.**
+  `tests/test_rd_hardlinks.py` wrote its generated helper to a **fixed**
+  path, `tests/.tmp_fixhardlinks.py`, inside the tracked tree, at both of its
+  call sites. Two consequences: (1) two concurrent runs collided (one saw
+  `FileNotFoundError`), so an overlapping `phase5_guardrail_test.sh` run
+  (e.g. invoked from the phase 7 guardrail) false-FAILed the check
+  "tests/test_rd_hardlinks.py missing or failing"; (2) a crashed or
+  interrupted run left an untracked file that the path does not gitignore,
+  so `git status` went dirty and `phase8_diag.sh` D1 ("working tree clean")
+  failed until someone deleted it by hand. **Fix:** the test now calls
+  `private_script()`, which writes into a fresh `tempfile.mkdtemp()` dir
+  per run and removes the whole dir (`shutil.rmtree`) in the `finally`. The
+  assertions and PASS text are unchanged. **Rule going forward:** a test
+  never writes into the tracked tree; it uses a private per-run temp dir.
+  Gates: `ALL PASS`; two parallel runs both exit 0; `git status` clean and no
+  `tests/tmp_*` left behind; phase 5 and phase 8 guardrails `VERIFY_FAILS=0`.
+  Mutation: reintroducing the fixed path makes the parallel run collide
+  again (exit 1, `FileNotFoundError`). Guardrail scripts remain designed to
+  run sequentially.
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

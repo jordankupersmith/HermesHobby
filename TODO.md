@@ -714,6 +714,15 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       P8-M2 batches A/B1/B2/B3, M5 regressions and the diag sudo fix). P8-A5's
       registry digest re-check (manual §12c) is still an owner-run item; it is not
       claimed done here.
+- [x] **Post-1.0.0 — `test_rd_hardlinks.py` private work dir (2026-12-10, FIX 95).**
+      The test wrote its helper into the tracked `tests/` tree at a fixed path,
+      which made concurrent guardrail runs collide and left an untracked file
+      that broke `phase8_diag` D1 after a crash. It now uses a per-run
+      `mkdtemp` dir removed on exit. Verified: parallel runs both exit 0; tree
+      clean afterwards; guardrails PASS.
+      - **Open note:** guardrail scripts are designed to run sequentially.
+        Concurrent runs are safe for the `test_rd_hardlinks` suite only; do not
+        assume that holds for the other suites or the guardrails themselves.
 - [ ] **Post-1.0.0 follow-up: VM-side backup coverage.** `/var/lib/media-rename`,
       `/var/lib/media-research` and `/etc/media-research.env` live inside `media-vm`,
       so the host-side collector records them as "source absent". Add VM-side

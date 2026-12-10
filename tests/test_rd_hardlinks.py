@@ -9,8 +9,10 @@ the downloadclient `category` trap in tests/test_rd.py.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -92,11 +94,19 @@ def check(label, cond, detail=""):
         fails += 1
 
 
+def private_script():
+    """Write the generated helper into a fresh per-run dir (never the repo)."""
+    d = tempfile.mkdtemp(prefix="rd-hardlinks-")
+    script = os.path.join(d, "fixhardlinks.py")
+    with open(script, "w") as f:
+        f.write(block())
+    return d, script
+
+
 def run(cfg, drop_field=False):
     state = State(cfg, drop_field)
     srv = serve(state)
-    script = os.path.join(os.path.dirname(SRC), "tests", ".tmp_fixhardlinks.py")
-    open(script, "w").write(block())
+    d, script = private_script()
     env = dict(os.environ, RDK=KEY)
     try:
         r = subprocess.run(
@@ -105,7 +115,7 @@ def run(cfg, drop_field=False):
             capture_output=True, text=True, env=env)
     finally:
         srv.shutdown()
-        os.unlink(script)
+        shutil.rmtree(d, ignore_errors=True)
     return r, state
 
 
@@ -166,8 +176,7 @@ def run_reject():
 
     srv = HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    script = os.path.join(os.path.dirname(SRC), "tests", ".tmp_fixhardlinks.py")
-    open(script, "w").write(block())
+    d, script = private_script()
     env = dict(os.environ, RDK=KEY)
     try:
         r = subprocess.run(
@@ -176,7 +185,7 @@ def run_reject():
             capture_output=True, text=True, env=env)
     finally:
         srv.shutdown()
-        os.unlink(script)
+        shutil.rmtree(d, ignore_errors=True)
     return r
 
 
