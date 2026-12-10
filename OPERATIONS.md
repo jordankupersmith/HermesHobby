@@ -627,18 +627,41 @@ under *Existing manual backups* below.
 
 Media files under `/data/media` are **not** backed up. They are large,
 re-obtainable, and `/data` is not mounted on the host (the LV is passed through
-to `media-vm`). The planned archive contains:
+to `media-vm`). The archive contains **host** sources and **media-vm** sources;
+the two are collected by different mechanisms and land under different
+top-level directories.
 
-| Source | Where it lives | Notes |
+#### Host sources (collected locally on HOSTNAME)
+
+| Source | Notes |
+| --- | --- |
+| `/etc/media-vm/` | deploy key, `known_hosts`, `vpn.env`, qBt password file, CA. Secret-bearing. Archive is 0600. |
+| `/etc/litellm/`, `/etc/hermes/` | LiteLLM and Hermes env files and config. Secret-bearing. |
+| `/opt/media-assistant/` | assistant code and `.env`. Secret-bearing. |
+| `/var/lib/media-assistant/requests.db` | assistant state DB. Copied with SQLite `.backup`, never a raw file copy. |
+| `/var/backups/phase5/` | existing Radarr quality-profile JSON backups. |
+
+#### media-vm sources (pulled over SSH with the deploy key)
+
+| Source | Where it lands in the archive | Notes |
 | --- | --- | --- |
-| `/data/config` (media-vm) | Jellyfin DB, Radarr, Sonarr, Prowlarr, Lidarr, Bazarr, qBittorrent, Jellyseerr, gluetun | Cache directories excluded. Read over SSH with the deploy key. |
-| `/etc/media-vm/` (host) | deploy key, `known_hosts`, `vpn.env`, qBt password file, CA | Secret-bearing. Archive is 0600. |
-| `/etc/litellm/`, `/etc/hermes/` (host) | LiteLLM and Hermes env files and config | Secret-bearing. |
-| `/opt/media-assistant/` (host) | assistant code and `.env` | Secret-bearing. |
-| `/var/lib/media-assistant/requests.db` (host) | assistant state DB | Copied with SQLite `.backup`, never a raw file copy. |
-| `/var/lib/media-rename/`, `/var/lib/media-research/` (host) | rename maps, research state | |
-| `/var/backups/phase5/` (host) | existing Radarr quality-profile JSON backups | |
-| git bundle of this repo | `git bundle create` of all refs | Captures the exact committed state. |
+| `/data/config` | `config/` | Jellyfin DB, Radarr, Sonarr, Prowlarr, Lidarr, Bazarr, qBittorrent, Jellyseerr, gluetun. Cache directories excluded. Every `*.db`/`*.sqlite*` is copied with `sqlite3 .backup` + integrity check. |
+| `/etc/media-research.env` | `vm-state/etc/media-research.env` | Research-unit config (root:root 0600). Secret-bearing. |
+| `/var/lib/media-rename/` | `vm-state/var/lib/media-rename/` | Rename-unit state (done list, last-map). |
+| `/var/lib/media-research/` | `vm-state/var/lib/media-research/` | Research-unit state (`state.json`). |
+| git bundle of this repo | `repo/` | `git bundle create` of all refs. Captures the exact committed state. |
+
+**Why the `vm-state/` prefix.** The rename/research units and their env file
+live *inside* `media-vm`, not on the host — an earlier version of the collector
+looked for them on the host and recorded them as "source absent". They are now
+pulled over SSH in a single round trip and archived under `vm-state/`, so a
+VM-side path can never collide with the host's `var/lib/...` tree.
+
+**Absent members are not an error.** The VM-side tar runs with
+`--ignore-failed-read`: a member that does not exist (e.g. a unit that has not
+written its state yet) produces a `Warning: Cannot stat` line on stderr and the
+tar still exits 0. The run continues, `vm-state/` may legitimately be empty,
+and the manifest records what was actually collected.
 
 Archives contain secrets. Never copy one into the repo, a chat, or a commit.
 

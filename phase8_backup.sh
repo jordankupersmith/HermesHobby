@@ -20,10 +20,12 @@
 # Scope (config + secrets; media under /data/media is deliberately NOT backed up)
 #   media-vm : /data/config  (pull over SSH with the deploy key; cache,
 #              transcodes and logs excluded; SQLite DBs via safe .backup copies)
+#              /etc/media-research.env  /var/lib/media-rename/
+#              /var/lib/media-research/   (archived under vm-state/ so it can
+#              never collide with the host var/lib/... tree)
 #   host     : /etc/media-vm/  /etc/litellm/  /etc/hermes/
 #              /opt/media-assistant/  (code + .env)
 #              /var/lib/media-assistant/  (requests.db via safe .backup)
-#              /var/lib/media-rename/  /var/lib/media-research/
 #              /var/backups/phase5/
 #   repo     : git bundle (--all) of $REPO_DIR   (committed state only)
 #
@@ -421,6 +423,40 @@ PY
     log "collected vm-config DBs: $n safe copies"
 }
 
+# The rename/research unit state and the research unit's env file live INSIDE
+# media-vm, not on the host: the host collector used to look for them here and
+# record them as "source absent". They are pulled in ONE ssh round trip and
+# archived under vm-state/ — deliberately prefixed, so a VM path can never
+# collide with the host's var/lib/... tree.
+#
+# Fail-open on an absent member: GNU tar with --ignore-failed-read exits 0 and
+# only warns on stderr ("Cannot stat: No such file or directory"), so a unit
+# that has not written its state yet is NOT a backup failure. A non-zero rc
+# (the VM is unreachable, the archive is unreadable) IS fatal.
+collect_vm_state() {  # $PAY
+    local pay="$1" rc=0 n=0
+    log "pulling rename/research unit state + media-research.env from media-vm ($VM)…"
+    rc=0
+    vm_ssh "sudo tar -C / --ignore-failed-read -czf - \
+        etc/media-research.env var/lib/media-rename var/lib/media-research" \
+        > "$WORK/vm-state.tgz" 2> "$WORK/vm-state.err" </dev/null || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        die "tar of VM state failed (rc=$rc): $(tail -c 400 "$WORK/vm-state.err")"
+    fi
+    if [ -s "$WORK/vm-state.err" ]; then
+        # GNU tar warns ("Cannot stat: No such file or directory") for an
+        # absent member but still exits 0: a unit that has not written its
+        # state yet is not a backup failure. These lines carry paths only.
+        log "warn: vm-state: $(tail -c 300 "$WORK/vm-state.err" | tr '\n' ' ')"
+    fi
+    [ -s "$WORK/vm-state.tgz" ] || die "VM state archive is empty — nothing was collected from media-vm"
+    mkdir -p -- "$pay/vm-state"
+    tar -xzf "$WORK/vm-state.tgz" -C "$pay/vm-state" \
+        || die "could not extract the VM state archive"
+    n="$(find "$pay/vm-state" -type f | wc -l)"
+    log "collected vm-state: $n files (rename/research unit state + media-research.env)"
+}
+
 collect_host() {  # $PAY
     local pay="$1"
     collect_tree "$HOST_ROOT/etc/media-vm"               "$pay/etc/media-vm"               "host /etc/media-vm"
@@ -428,8 +464,6 @@ collect_host() {  # $PAY
     collect_tree "$HOST_ROOT/etc/hermes"                 "$pay/etc/hermes"                 "host /etc/hermes"
     collect_tree "$HOST_ROOT/opt/media-assistant"        "$pay/opt/media-assistant"        "host /opt/media-assistant"
     collect_tree "$HOST_ROOT/var/lib/media-assistant"    "$pay/var/lib/media-assistant"    "host /var/lib/media-assistant (requests.db via safe .backup)"
-    collect_tree "$HOST_ROOT/var/lib/media-rename"       "$pay/var/lib/media-rename"       "host /var/lib/media-rename"
-    collect_tree "$HOST_ROOT/var/lib/media-research"     "$pay/var/lib/media-research"     "host /var/lib/media-research"
     collect_tree "$HOST_ROOT/var/backups/phase5"         "$pay/var/backups/phase5"         "host /var/backups/phase5"
 }
 
@@ -554,9 +588,9 @@ do_plan() {
     fi
     echo
     echo "== sources (sizes are best-effort; unreadable without root) =="
+    echo "  -- host --"
     for src in /etc/media-vm /etc/litellm /etc/hermes /opt/media-assistant \
-               /var/lib/media-assistant /var/lib/media-rename \
-               /var/lib/media-research /var/backups/phase5; do
+               /var/lib/media-assistant /var/backups/phase5; do
         if [ -e "$src" ]; then
             size="$(du -sh -- "$src" 2>/dev/null | cut -f1)" || size="unreadable without root"
             printf '  %-32s %s\n' "$src" "$size"
@@ -574,7 +608,11 @@ do_plan() {
     else
         echo "  REPO_DIR                         (unset — install /etc/systembuild/site.env)"
     fi
+    echo "  -- media-vm (pulled over SSH) --"
     echo "  VM /data/config (media-vm): excluded cache/transcodes/logs; DBs via safe .backup"
+    echo "  VM /etc/media-research.env (media-vm): research unit config -> vm-state/"
+    echo "  VM /var/lib/media-rename (media-vm): rename unit state -> vm-state/"
+    echo "  VM /var/lib/media-research (media-vm): research unit state -> vm-state/"
     echo
     echo "== offsite =="
     echo "BACKUP_MAC           : ${BACKUP_MAC:-(unset — install /etc/systembuild/site.env)}"
@@ -636,6 +674,7 @@ do_apply() {
 
     collect_vm_config "$pay"
     collect_vm_dbs "$pay"
+    collect_vm_state "$pay"
     collect_host "$pay"
     collect_repo_bundle "$pay"
     write_manifest "$pay"
@@ -653,7 +692,7 @@ do_apply() {
     fi
     tarball="$WORK/$name"
     log "creating archive (tar.gz, then GPG AES256)…"
-    tar -C "$pay" -czf "$tarball" manifest.txt config etc opt var repo
+    tar -C "$pay" -czf "$tarball" manifest.txt config etc opt var repo vm-state
     gpg_encrypt "$tarball" "$BACKUP_DEST/$name.gpg"
     own_root "$BACKUP_DEST/$name.gpg"
     chmod 0600 "$BACKUP_DEST/$name.gpg"
@@ -715,8 +754,9 @@ unreachable Mac) is retried hourly until it succeeds. flock prevents overlap.
 
 What is collected: /data/config from media-vm (DBs via sqlite .backup),
 /etc/media-vm, /etc/litellm, /etc/hermes, /opt/media-assistant,
-/var/lib/media-assistant, /var/lib/media-rename, /var/lib/media-research,
-/var/backups/phase5, and a git bundle of the repo. /data/media is NOT backed up.
+/var/lib/media-assistant, /var/backups/phase5, a git bundle of the repo, and
+the rename/research unit state plus the research env file from media-vm
+(archived under vm-state/). /data/media is NOT backed up.
 HELP
 }
 

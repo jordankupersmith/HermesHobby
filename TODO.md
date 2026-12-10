@@ -723,10 +723,21 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       - **Open note:** guardrail scripts are designed to run sequentially.
         Concurrent runs are safe for the `test_rd_hardlinks` suite only; do not
         assume that holds for the other suites or the guardrails themselves.
-- [ ] **Post-1.0.0 follow-up: VM-side backup coverage.** `/var/lib/media-rename`,
-      `/var/lib/media-research` and `/etc/media-research.env` live inside `media-vm`,
-      so the host-side collector records them as "source absent". Add VM-side
-      collection and tests.
+- [x] **Post-1.0.0 follow-up: VM-side backup coverage (2026-12-10, FIX 96).**
+      `/var/lib/media-rename`, `/var/lib/media-research` and
+      `/etc/media-research.env` live inside `media-vm`, so the host-side
+      collector recorded them as "source absent". The two host collector lines
+      are gone; a new `collect_vm_state()` pulls the VM-side state in ONE ssh
+      round trip (`tar -C / --ignore-failed-read`) and archives it under
+      `vm-state/` (so it can never collide with the host `var/lib/...` tree).
+      An absent member is a warning, not a failure. Offline suite
+      `tests/test_phase8_backup.py` grew a mutation-proof test for it
+      (13/13 PASS); phase 4/7/8 guardrails `VERIFY_FAILS=0`.
+      - **Still owner-run:** a fresh `--apply` is needed to prove the new
+        members land in a real archive (the live VM must have the
+        rename/research units deployed), and
+        `sudo bash phase8_step1_install.sh` must be re-run so the canonical
+        `/usr/local/sbin/phase8/phase8_backup.sh` matches the repo copy.
 - [ ] **Move the pre-rewrite git bundle to the backup destination.** The bundle is at
       `/tmp/opencode/pre-rewrite/` and is not yet under `/var/backups/systembuild/`.
 - [ ] **Confirm the backup passphrase is in the password manager.** The archive is
@@ -837,7 +848,6 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
         media-vm via the deploy key with cache/transcodes/logs excluded;
         `/etc/media-vm`, `/etc/litellm`, `/etc/hermes`,
         `/opt/media-assistant`, `/var/lib/media-assistant`,
-        `/var/lib/media-rename`, `/var/lib/media-research`,
         `/var/backups/phase5`, plus a `git bundle --all` of the repo. Every
         `*.db`/`*.sqlite*` is copied with `sqlite3 .backup` (python3 sqlite3
         backup API fallback — `sqlite3` CLI is absent on the host) and

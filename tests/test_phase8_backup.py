@@ -72,6 +72,13 @@ def rewrite(s):
     s = re.sub(r"\bsudo ", "", s)
     s = s.replace(FAKE, "\x01")
     s = re.sub(r"(?<![\w.\x01])/(data|tmp)\b", lambda m: FAKE + "/" + m.group(1), s)
+    # The media-vm filesystem ROOT is FAKE_ROOT in the fake tree. The VM-side
+    # unit state (etc/media-research.env, var/lib/media-rename,
+    # var/lib/media-research) is collected with `tar -C / <members>`, so
+    # remapping that root is what makes those members resolve inside the fake
+    # tree (and keeps the archive member names relative, exactly as on the
+    # real VM).
+    s = re.sub(r"(?<![\w.\x01])(-C )/(?=\s|$)", lambda m: m.group(1) + "\x01/", s)
     return s.replace("\x01", FAKE)
 
 
@@ -210,6 +217,18 @@ class Phase8BackupTests(unittest.TestCase):
         self.make_db(os.path.join(cfg, "radarr", "radarr.db"), rows=4, wal=False)
         self.make_db(os.path.join(cfg, "sonarr", "sonarr.db"), rows=5, wal=False)
         os.makedirs(os.path.join(self.fake, "tmp"), exist_ok=True)
+
+        # VM-side unit state. These live INSIDE media-vm (not on the host):
+        # the research unit's env file and the two unit state directories.
+        # The fake tree models the media-vm filesystem root as FAKE_ROOT, so
+        # the paths the collector tars with `tar -C /` resolve here.
+        self.vm_state_secret = "RESEARCHSECRET-" + secrets.token_hex(16)
+        write(os.path.join(self.fake, "etc", "media-research.env"),
+              "RESEARCH_SECRET=" + self.vm_state_secret + "\n")
+        write(os.path.join(self.fake, "var", "lib", "media-rename", "done.list"),
+              "Movie A (2020)\n")
+        write(os.path.join(self.fake, "var", "lib", "media-research", "state.json"),
+              '{"1": "Movie A (2020)"}\n')
 
         write(os.path.join(self.host, "etc", "media-vm", "deploy_ed25519"),
               self.host_secret + "\n")
@@ -443,6 +462,66 @@ class Phase8BackupTests(unittest.TestCase):
         for secret in (self.vm_secret, self.host_secret, self.passphrase):
             self.assertNotIn(secret, manifest)
             self.assertNotIn(secret, p.stdout + p.stderr)
+
+    def test_vm_state_and_research_env_archived_from_media_vm(self):
+        # The rename/research unit state and /etc/media-research.env live
+        # INSIDE media-vm, not on the host. They must be pulled over SSH and
+        # archived under vm-state/, and the host collector must no longer
+        # report them as "source absent".
+        p = self.apply()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = self.extract(self.archive())
+
+        for rel in ("vm-state/etc/media-research.env",
+                    "vm-state/var/lib/media-rename/done.list",
+                    "vm-state/var/lib/media-research/state.json"):
+            self.assertTrue(os.path.exists(os.path.join(out, *rel.split("/"))),
+                            "%s missing from the archive" % rel)
+
+        # The host collector must not claim these VM-side paths are missing.
+        log = p.stdout + p.stderr
+        absent = [ln for ln in log.splitlines() if "source absent" in ln]
+        for ln in absent:
+            self.assertNotIn("media-rename", ln,
+                             "the host collector must not look for media-rename: %s" % ln)
+            self.assertNotIn("media-research", ln,
+                             "the host collector must not look for media-research: %s" % ln)
+        self.assertNotIn("source absent, recorded as missing: /var/lib/media-rename", log)
+        self.assertNotIn("source absent, recorded as missing: /var/lib/media-research", log)
+
+        # The manifest must list them (paths + sha256, never secret values).
+        with open(os.path.join(out, "manifest.txt")) as fh:
+            manifest = fh.read()
+        for rel in ("vm-state/etc/media-research.env",
+                    "vm-state/var/lib/media-rename/done.list",
+                    "vm-state/var/lib/media-research/state.json"):
+            self.assertIn(rel, manifest, "%s missing from the manifest" % rel)
+        self.assertNotIn(self.vm_state_secret, manifest,
+                         "the manifest must never carry secret values")
+
+        # The unit state really came from the VM side.
+        with open(os.path.join(out, "vm-state", "etc", "media-research.env")) as fh:
+            self.assertIn("RESEARCH_SECRET=", fh.read())
+
+    def test_vm_state_absent_on_vm_is_not_a_backup_failure(self):
+        # Fail-open rule: GNU tar with --ignore-failed-read exits 0 and only
+        # warns on stderr for an absent member. A unit that has not written
+        # its state yet must NOT fail the backup — vm-state/ is simply empty.
+        shutil.rmtree(os.path.join(self.fake, "var", "lib", "media-rename"))
+        shutil.rmtree(os.path.join(self.fake, "var", "lib", "media-research"))
+        os.remove(os.path.join(self.fake, "etc", "media-research.env"))
+        p = self.apply()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("collected vm-state: 0 files", p.stdout)
+        out = self.extract(self.archive())
+        self.assertTrue(os.path.isdir(os.path.join(out, "vm-state")))
+        self.assertEqual(os.listdir(os.path.join(out, "vm-state")), [])
+        # The host collector must still not look for those paths.
+        log = p.stdout + p.stderr
+        for ln in log.splitlines():
+            if "source absent" in ln:
+                self.assertNotIn("media-rename", ln)
+                self.assertNotIn("media-research", ln)
 
     def test_concurrent_run_refused_by_flock(self):
         fh = open(self.lock, "w")

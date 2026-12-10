@@ -417,7 +417,7 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
 - **P8-M2 batch B1 (2026-12-09, offline) — site-config refactor of the remaining operational scripts.** The same batch-A pattern now covers 23 scripts: operational ones (`phase1_apply.sh`, `phase2_apply.sh`, `phase3_apply.sh`, `phase3_env_fix.sh`, `phase4_apply.sh`, `phase5_fix50_apply.sh`, `phase5_step1_install.sh`, `phase6_apply.sh`, `phase6_step1_install.sh`, `phase7_apply.sh`, `phase7_diag.sh`, `phase7_step1_install.sh`, `phase8_step1_install.sh`) source `/etc/systembuild/site.env` and fail closed on a missing/placeholder config; read-only ones (`phase5_fix50_verify.sh`, `phase8_diag.sh`) fall back to the tracked `site.env.example` and say so. Quoted heredocs that carry no shell metacharacters were unquoted so `${LAN_IP}`/`${VM_IP}`/`${LAN_SUBNET}`/`${SITE_USER}` expand at write time (`phase1` sshd/socket units, `phase5_fix50` proxy socket/service units incl. `IPAddressAllow=${LAN_SUBNET} ${VM_IP}`, `phase6` media-normalize-sync `ExecStart` ssh `${SITE_USER}@${VM_IP}`); the `phase7_diag` ufw row EREs are built at runtime from `LAN_SUBNET_RE="${LAN_SUBNET//./\.}"` and the S2 exact-listener string uses `${LAN_IP}`. Guardrails: phase4 G9 chown audit is structural on `${SITE_USER}`; phase7 G7/G11 build the site-literal regex from the sourced values (placeholder tokens offline, real values as root); phase8 G7 no longer embeds the identifier regex — real site.env → value scan of the tree from the sourced values (`PHASE8_ALLOW_PRE_REWRITE` semantics preserved), example fallback → structural mode (no `*.sh` hard-assigns an identifier; the 16 site-aware scripts must reference the `${VAR}` form). `phase8_backup.sh` defaults (VM_IP / `SITE_USER@MAC_HOST` / MAC_DIR / `SITE_HOME`/Documents/SystemBuild) now come from the site.env layer with env override preserved and NO hardcoded fallback: `--apply` fails closed naming the missing keys, `--plan` works unprivileged printing `(unset …)` notes. `phase3_diag`/`phase4_diag`/`phase6_diag` carried comment-only hits (reworded); `phase3_guardrail_test.sh` had zero hits. **Gates:** `bash -n` clean ×23; banned-literal grep over the 23 files → 0 hits (also bare `USERNAME`, `192.168.1.0/24`, `MAC_HOST`, `/Users/USERNAME`, `USERNAME@`); guardrails `VERIFY_FAILS=0` (phase3, phase4, phase5, phase7, phase8-with-banner); RFC 5737 echo-harness verification of every converted remote command/heredoc/ufw-row regex; 4+1 mutations each caught and restored hash-identical (phase7_diag hard-assignment → phase8 G7; phase1 stripped of `${VAR}` refs → phase8 G7; extra `${SITE_USER}` chown → phase4 G9; VM IP injected into `media_assistant.py` → phase7 G7+G11; phase8 `--apply` site-gap die functional). One mishap during mutation restore (a blanket `sed` deleted blank lines from `phase7_diag.sh`) was fully recovered byte-for-byte (md5 `ebf84c9e…` re-verified) from the pre-batch copy in `/tmp/opencode/p8mut/`. **Still open for batch B2:** `phase5_compose.yaml`, remaining helpers/docs/logs, git-history redaction, and creating the real `site.env` on the host before any apply is run.
 
 - **M4 history redaction (2026-12-09) — DONE.** The git history was rewritten with `git filter-repo --replace-text` (the full map lives in `/tmp/opencode/replace.txt` and was applied to both file contents and commit messages): the LAN IP, VM IP, Mac host IP, VPN exit/tunnel IPs, the home-directory path (now `/home/USERNAME`), the host hostname (now `HOSTNAME`), and the username (now `USERNAME`) are redacted across all 56 commits; the commit count and tree shape are unchanged. Old objects may still persist in remote caches, forks, or pre-existing clones — any clone made before 2026-12-09 still contains the identifiers and should be re-cloned or deleted. A backup bundle of the pre-rewrite history is at `/tmp/opencode/pre-rewrite/pre-rewrite-2026-12-09-2100.bundle`; the owner should move it to `/var/backups/systembuild/` (root-owned, `0600`) so it outlives `/tmp`. `/etc/systembuild/site.env` on the host is the runtime source of the real values — the tracked tree intentionally carries only the `site.env.example` placeholders. The rewritten history was **force-pushed to `origin/main` on 2026-12-09** (owner-authorized, `--force-with-lease`, old remote tip `fe7fe86` → `742ee6c`) and verified with a clean remote clone (phase 5/7/8 guardrails + all 22 `tests/test_*.py` suites PASS). The `v1.0.0` tag remains owner-run.
-- **2026-12-10 RELEASE — `v1.0.0` (Phases 0–8 complete).** Four live gates green on the production host: `phase5_diag.sh` `VERIFY_FAILS=0`; `phase7_apply.sh` `VERIFY_FAILS=0` (V1–V10, incl. the 22 offline suites and `test_phase8_backup.py`); `phase7_diag.sh` `VERIFY_FAILS=0` (S1–S11, incl. no live secret in tracked files or git history); `phase8_diag.sh` `VERIFY_FAILS=0` (D1–D8). First encrypted backup archived (`2026-12-10-systembuild.tar.gz.gpg`, 1350 members, 19 SQLite safe copies, sha256 `8b2e175cfa00e656f5560971b89c027d73236aa60b792f8e7e8050b25079543e`); `--verify` and `--restore-check` passed (20 SQLite copies integrity-checked, git bundle verified); offsite copy on the site Mac verified with `shasum -a 256 -c`. Repo renamed to `HermesHobby`; history redacted (M4). Open follow-ups, none claimed done: VM-side backup collection for `/var/lib/media-rename`, `/var/lib/media-research` and `/etc/media-research.env`; moving the pre-rewrite bundle to the backup destination; confirming the backup passphrase is in the password manager; the PLANNED Telegram ready-notice subtitle gate (see `TODO.md`).
+- **2026-12-10 RELEASE — `v1.0.0` (Phases 0–8 complete).** Four live gates green on the production host: `phase5_diag.sh` `VERIFY_FAILS=0`; `phase7_apply.sh` `VERIFY_FAILS=0` (V1–V10, incl. the 22 offline suites and `test_phase8_backup.py`); `phase7_diag.sh` `VERIFY_FAILS=0` (S1–S11, incl. no live secret in tracked files or git history); `phase8_diag.sh` `VERIFY_FAILS=0` (D1–D8). First encrypted backup archived (`2026-12-10-systembuild.tar.gz.gpg`, 1350 members, 19 SQLite safe copies, sha256 `8b2e175cfa00e656f5560971b89c027d73236aa60b792f8e7e8050b25079543e`); `--verify` and `--restore-check` passed (20 SQLite copies integrity-checked, git bundle verified); offsite copy on the site Mac verified with `shasum -a 256 -c`. Repo renamed to `HermesHobby`; history redacted (M4). Open follow-ups, none claimed done: VM-side backup collection for `/var/lib/media-rename`, `/var/lib/media-research` and `/etc/media-research.env` (implemented offline as **FIX 96** later the same day — see the FIX 96 entry; the live `--apply` proof is still owner-run); moving the pre-rewrite bundle to the backup destination; confirming the backup passphrase is in the password manager; the PLANNED Telegram ready-notice subtitle gate (see `TODO.md`).
 
 - **M3 rename — DONE (2026-12-09).** The GitHub repository was renamed `hermes_agent` → **`jordankupersmith/HermesHobby`**; `origin` points at the new URL and the docs' clone URLs were updated in the same change. Deliberate historical mentions of the old name remain in `phase5_manual_steps.md` (the D3 check's explanation) — they are records, not live URLs.
 - **M5 live-run regressions fixed (2026-12-10, offline).** Four post-apply issues from the M5 live convergence: (1) `phase8_backup.sh` `SITE_ENV` is now overridable and the test points it at a nonexistent path so a production `site.env` cannot leak `VM_IP`/`SITE_USER` into a test run; (2) `phase7_diag.sh` accepts the Bazarr 1.5.6 tag OR its exact pinned digest (`lscr.io/linuxserver/bazarr@sha256:047222…aa5a`, no wildcard); (3) `phase8_step1_install.sh` installs `phase8_diag.sh`, `phase8_guardrail_test.sh` and `phase8_site_env.sh` (0755) and `bash -n`s every `.sh` in `FILES` — the M5 run had hit "No such file" for the installed diag; (4) `phase5_diag.sh` S11 prunes the `.trickplay` directory itself (Jellyfin cache) in the no-space find; real library paths still fail and the phase-5 guardrail string was updated in lockstep. Gates: both suites PASS, phase 5/7/8 guardrails `VERIFY_FAILS=0`, mutations on the Bazarr pattern (both directions) and the trickplay prune caught and restored.
@@ -486,4 +486,68 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
   Mutation: reintroducing the fixed path makes the parallel run collide
   again (exit 1, `FileNotFoundError`). Guardrail scripts remain designed to
   run sequentially.
+- **2026-12-10 FIX 96 — the backup missed the VM-side rename/research state
+  and `/etc/media-research.env` (the collector looked on the host for paths
+  that live inside `media-vm`).** The real `--apply` logged
+  `warn: source absent, recorded as missing: /var/lib/media-rename (host
+  /var/lib/media-rename)` and the same for `/var/lib/media-research` — the
+  `collect_host()` collector ran on HOSTNAME, but both directories (and the
+  research unit's env file) live **inside media-vm**, next to the units that
+  write them. `phase5_diag.sh` S11 confirms all three exist in the VM. So the
+  gap was structural, not a transient failure: **the host collector can never
+  see a VM-side path.** `/etc/media-research.env` (root:root 0600, the
+  research unit's config) was missing entirely — nothing referenced it.
+  **Fix — `phase8_backup.sh`:** the two `collect_tree` lines for
+  `var/lib/media-rename` and `var/lib/media-research` are **removed** from
+  `collect_host()`, and a new `collect_vm_state()` pulls the VM-side state in
+  **one** ssh round trip:
+  `sudo tar -C / --ignore-failed-read -czf - etc/media-research.env
+  var/lib/media-rename var/lib/media-research`. It is called right after
+  `collect_vm_dbs()` in `do_apply`. **Archive layout:** the tar members are
+  relative to `/` (`etc/…`, `var/lib/…`), and they are extracted into
+  `$pay/vm-state/`, so the archive carries
+  `vm-state/etc/media-research.env`,
+  `vm-state/var/lib/media-rename/…` and
+  `vm-state/var/lib/media-research/…`. The `vm-state/` prefix is
+  deliberate: it guarantees a VM-side path can never collide with the host's
+  `var/lib/…` tree (the host's `var/lib/media-assistant/` is archived
+  separately, under `var/lib/media-assistant/`). `vm-state` was added to the
+  `tar -C "$pay" … manifest.txt config etc opt var repo vm-state` member list;
+  `manifest.txt` lists the new paths with their sha256 (never their values).
+  **Fail-open on an absent member:** GNU tar with `--ignore-failed-read` exits
+  **0** and emits `Warning: Cannot stat: No such file or directory` on stderr
+  for a member that does not exist, while still archiving the present ones.
+  So a unit that has not written its state yet is **not** a backup failure:
+  the stderr is logged as `warn: vm-state: …` (paths only — those tar lines
+  never carry file contents) and the run continues. Only a non-zero rc (the VM
+  is unreachable, the archive is unreadable) is fatal (`die` with the stderr
+  tail, like `collect_vm_config`). **No new `REQUIRED_MEMBERS` entry was
+  added** — an empty `vm-state/` is legitimate, so the member must not become
+  a hard verify gate. The space guard, the safe-DB path, the retention logic
+  and the Mac copy were **not** touched.
+  **Test — `tests/test_phase8_backup.py`:** the offline `ssh`/`scp` shim's
+  `rewrite()` now also remaps the media-vm filesystem **root** (`tar -C /`) to
+  the fake tree root, so the VM state resolves inside the fake tree (the
+  existing `/data` + `/tmp` mapping and the "ssh eats the DB list" reproduction
+  are unaffected — the shim only runs VM commands, so host paths cannot be
+  hit). `make_fake_tree()` creates `$FAKE/etc/media-research.env` (with a
+  random `RESEARCH_SECRET=`), `$FAKE/var/lib/media-rename/done.list` and
+  `$FAKE/var/lib/media-research/state.json`. The new test
+  `test_vm_state_and_research_env_archived_from_media_vm` runs `--apply`,
+  extracts the archive and asserts: the three `vm-state/…` members are
+  present; the log contains **no** `source absent … media-rename` /
+  `media-research` line; the manifest lists all three; and the manifest never
+  carries the secret value. **Mutation-tested twice:** (1) dropping `vm-state`
+  from the archive member list → the new test fails (and only it);
+  (2) putting the two `collect_tree` lines back into `collect_host()` → the
+  new test fails on the "source absent" assertion (and only it). Both
+  mutations were reverted and the file restored byte-identical (`md5sum -c`
+  OK). **Gates:** `bash -n phase8_backup.sh` clean; `tests/test_phase8_backup.py`
+  13/13 PASS (`VERIFY_FAILS=0`); `phase8_guardrail_test.sh`,
+  `phase7_guardrail_test.sh` and `phase4_guardrail_test.sh` all
+  `VERIFY_FAILS=0`. **Still owner-run:** a fresh `--apply` on the live host is
+  needed to prove the new members land in a real archive (the live VM has to
+  have the rename/research units deployed), and the canonical installed copy
+  `/usr/local/sbin/phase8/phase8_backup.sh` drifts until
+  `sudo bash phase8_step1_install.sh` is re-run.
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

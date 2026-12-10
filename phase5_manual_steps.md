@@ -2690,9 +2690,11 @@ sudo bash phase8_backup.sh --restore-check /var/backups/systembuild/<archive>.gp
 - `--plan` prints sources, sizes (best-effort), destination, tools, offsite
   target and schedule; it writes nothing and reads no secrets.
 - `--apply` order of operations: pull `/data/config` from media-vm over SSH
-  (cache/transcodes/logs excluded) → safe SQLite copies → host trees → repo
-  git bundle → manifest (paths + sha256 + counts, no secret values) →
-  `tar.gz` → `gpg --symmetric --cipher-algo AES256` → `.sha256` → **verify the
+  (cache/transcodes/logs excluded) → safe SQLite copies → pull the media-vm
+  rename/research unit state + `/etc/media-research.env` (archived under
+  `vm-state/`) → host trees → repo git bundle → manifest (paths + sha256 +
+  counts, no secret values) → `tar.gz` →
+  `gpg --symmetric --cipher-algo AES256` → `.sha256` → **verify the
   new archive** → prune retention (only after verify) → scp to the Mac.
 - `--verify` checks mode 0600, the `.sha256`, and the required archive members.
 - `--restore-check` extracts to a private temp dir and runs
@@ -2702,13 +2704,32 @@ sudo bash phase8_backup.sh --restore-check /var/backups/systembuild/<archive>.gp
 ### 11e. What is in the archive
 
 `<UTC-date>-systembuild.tar.gz.gpg` (+ `.sha256`) in `/var/backups/systembuild`
-(dir 0700, archive 0600): media-VM `/data/config` (every `*.db`/`*.sqlite*`
-copied via `sqlite3 .backup` + integrity check — never a raw `cp` of a live
-DB), `/etc/media-vm/`, `/etc/litellm/`, `/etc/hermes/`,
-`/opt/media-assistant/`, `/var/lib/media-assistant/`,
-`/var/lib/media-rename/`, `/var/lib/media-research/`, `/var/backups/phase5/`,
-a git bundle of the repo (committed state only), and `manifest.txt`. **Media
-under `/data/media` is not backed up** (large, re-obtainable). Archives contain
+(dir 0700, archive 0600). The archive holds **host** and **media-vm** sources
+under different top-level directories.
+
+**Host (collected locally):** `/etc/media-vm/`, `/etc/litellm/`,
+`/etc/hermes/`, `/opt/media-assistant/`, `/var/lib/media-assistant/`,
+`/var/backups/phase5/`.
+
+**media-vm (pulled over SSH with the deploy key):**
+
+| Source | Lands in |
+| --- | --- |
+| `/data/config` | `config/` — every `*.db`/`*.sqlite*` copied via `sqlite3 .backup` + integrity check, never a raw `cp` of a live DB |
+| `/etc/media-research.env` | `vm-state/etc/media-research.env` (root:root 0600) |
+| `/var/lib/media-rename/` | `vm-state/var/lib/media-rename/` |
+| `/var/lib/media-research/` | `vm-state/var/lib/media-research/` |
+
+The `vm-state/` prefix is deliberate: the rename/research units and their env
+file live **inside** `media-vm`, not on the host, so they are pulled over SSH
+in one round trip and prefixed to guarantee they can never collide with the
+host's `var/lib/...` tree. The VM-side tar runs with `--ignore-failed-read`, so
+an absent member (a unit that has not written its state yet) only produces a
+stderr warning and leaves `vm-state/` empty — it is **not** a backup failure.
+
+Plus `repo/` (a git bundle of the repo — committed state only) and
+`manifest.txt` (paths + sha256 + counts, never secret values). **Media under
+`/data/media` is not backed up** (large, re-obtainable). Archives contain
 secrets: never copy one into the repo, a chat, or a commit.
 
 ### 11f. Schedule, retention, retry
