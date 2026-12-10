@@ -758,6 +758,24 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
         rename/research units deployed), and
         `sudo bash phase8_step1_install.sh` must be re-run so the canonical
         `/usr/local/sbin/phase8/phase8_backup.sh` matches the repo copy.
+- [x] **fix 97 — the VM probe was handed an empty base-URL list (2026-12-10).**
+      `library_status.sh` and `jellyfin_admin.sh` built the Jellyfin base list
+      as a bash **prefix assignment** on the `ssh` line; bash expands the
+      command line before it applies such an assignment, so the
+      `"$LS_BASES"` / `"$JF_PROBE_BASES"` in the argument list were expanded in
+      the parent shell where the variable did not exist yet. Under `set -u`
+      that printed `unbound variable` and handed the remote python an EMPTY
+      list, so the script reported a "Jellyfin is not answering" that was
+      never actually asked. Both assignments are hoisted onto their own
+      statement; `library_status.sh` now also says
+      `[note] media-vm probe returned no data (ssh/root prerequisites?) — Jellyfin was NOT probed`
+      when the probe produced no data at all, instead of blaming the
+      container. Guarded by `tests/test_library_status.py` and
+      `tests/test_jf.py` (mutation-tested: restoring the trailing backslash
+      fails both suites). **Owner-run:** re-run
+      `sudo bash library_status.sh "<title>"` on the live host — the
+      media-vm/Jellyfin section now actually probes and reports the real
+      file/library state instead of a false "not answering".
 - [ ] **Move the pre-rewrite git bundle to the backup destination.** The bundle is at
       `/tmp/opencode/pre-rewrite/` and is not yet under `/var/backups/systembuild/`.
 - [ ] **Confirm the backup passphrase is in the password manager.** The archive is

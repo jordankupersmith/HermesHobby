@@ -550,4 +550,75 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
   have the rename/research units deployed), and the canonical installed copy
   `/usr/local/sbin/phase8/phase8_backup.sh` drifts until
   `sudo bash phase8_step1_install.sh` is re-run.
+- **2026-12-10 FIX 97 — the "Jellyfin is not answering" message was a lie: a
+  bash prefix assignment is expanded AFTER the command line, so the VM probe
+  was handed an EMPTY base-URL list.** The owner's live
+  `sudo bash library_status.sh "<title>"` printed
+  `library_status.sh: line 745: LS_BASES: unbound variable` followed by
+  `Jellyfin is not answering on <VM_IP>:8096 — check the container`,
+  `no matching file in /data/media/movies` and
+  `Jellyfin: no matching movie item` — i.e. the script reported a dead
+  Jellyfin that was never even asked. **Root cause:** the probe was written
+  as a *prefix assignment* —
+  `LS_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096" \` on the `ssh`
+  line. Bash expands the whole command line (the argument list included)
+  **before** it applies a prefix assignment to the command's environment, so
+  the `"$(printf %q "$LS_BASES")"` inside the argument list was expanded in
+  the PARENT shell, where `LS_BASES` did not exist yet. Under `set -u` the
+  command substitution aborted with `unbound variable` and yielded the empty
+  string; the parent kept going (the abort is confined to the `$( )`
+  subshell), the remote python received `LS_BASES=` (empty), the probe found
+  no base, and the script blamed the container. **Fix — `library_status.sh`
+  and `jellyfin_admin.sh`:** the assignment is hoisted onto its **own
+  statement** (the trailing `\` is dropped), so the argument list is
+  expanded with the value already in place. Everything else on those lines
+  is byte-identical: same base list, same `sudo env` payload, same heredoc
+  bodies, same python, same verdict logic. The same shape existed in
+  `jellyfin_admin.sh` (`JF_PROBE_BASES`), which would have exited 5 with
+  "Jellyfin is not answering" for the same reason. **Second fix — the
+  message itself (`library_status.sh` only):** the probe result is now
+  classified. If the probe produced **no data at all** (missing/empty/
+  unparseable JSON — ssh failed, sudo refused, the remote python died) the
+  script now prints
+  `[note] media-vm probe returned no data (ssh/root prerequisites?) — Jellyfin was NOT probed`
+  and stops, so it no longer claims Jellyfin is down and no longer claims
+  the file is missing. A probe that **ran and found no base** keeps the
+  original "Jellyfin is not answering on … — check the container". **Repo
+  audit (whole tree):** `grep -nE '^[A-Za-z_][A-Za-z0-9_]*="[^"]*" *\\$' *.sh`
+  matched 11 lines. A purpose-written auditor (quote-aware tokenizer,
+  heredoc-body aware, parent-scope aware) walked **2234** logical commands
+  with a prefix assignment and **2272** prefix/argument pairs: **0**
+  dangerous. The two fixed scripts were the only *self-referencing* cases
+  (the prefix defines a var the argument list reads, and the parent never
+  set it). The 9 remaining matches are **legitimate** and stay:
+  `media_remove.sh:98–105` (`ENVF`, `RD_BASE`, `QB_BASE`, `VM_SSH_TARGET`,
+  `QBPWF`, `MEDIA_ASSISTANT_DB`, `QBT_ADMIN`, `JF_ADMIN`) all use the
+  `${VAR:-default}` / `${VAR:?guard}` form, so an unset parent is safe, and
+  none of them is referenced in the argument list (the child reads them from
+  its own environment); `radarr_admin.sh:125` (`LANGWANT="$LANGWANT"`) only
+  re-exports the value the parent already set at line 68. **Tests:**
+  `tests/test_library_status.py` and `tests/test_jf.py` each gained the pair
+  of assertions (`^LS_BASES=` / `^JF_PROBE_BASES=` present on its own line,
+  no `…\\\s*$` bug shape), plus a **behavioural** check that runs the
+  script's OWN probe command (extracted from the script under test, never
+  copied) under `set -u` with a stub `ssh` on `PATH` and asserts the remote
+  command received a **non-empty** base list — the new shared helper
+  `tests/prefix_probe.py` (stdlib only, not a suite). The "no data vs no
+  base" distinction is asserted with three fixtures (empty / unparseable /
+  missing file → the note, never "not answering"; `{"base": null}` → the
+  container message). **Mutation-tested (both, restored byte-identical by
+  `md5sum -c`):** restoring the trailing-backslash form in
+  `library_status.sh` makes `tests/test_library_status.py` FAIL with **5**
+  failures (the unbound-variable error and the empty `LS_BASES=` reproduced
+  verbatim), and restoring it in `jellyfin_admin.sh` makes
+  `tests/test_jf.py` FAIL with **5** failures. **Gates:** `bash -n` clean on
+  both scripts; `tests/test_library_status.py`, `tests/test_jf.py` and
+  `tests/test_media_remove.py` ALL PASS; all 22 `tests/test_*.py` suites
+  green; `phase7_guardrail_test.sh` and `phase8_guardrail_test.sh`
+  `VERIFY_FAILS=0`; the static grep no longer lists `jellyfin_admin.sh` or
+  `library_status.sh`. **No install step:** neither script has a copy under
+  `/usr/local/sbin/` — they are repo-only helpers, so the fix is live as soon
+  as the owner re-runs them from the checkout. **Still owner-run:** re-run
+  `sudo bash library_status.sh "<title>"` on the live host — the media-vm /
+  Jellyfin section now actually probes (see `TODO.md`).
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

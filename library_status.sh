@@ -742,7 +742,7 @@ fi
 echo "== media-vm (files + Jellyfin) =="
 # LS_BASES: Jellyfin base-URL candidates, VM bind first then loopback (the
 # compose file pins the published port to ${VM_IP} — see site.env).
-LS_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096" \
+LS_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096"
 ssh "${K[@]}" -o ConnectTimeout=15 "$VM" \
     "sudo env LS_BASES=$(printf %q "$LS_BASES") LS_TERM=$(printf %q "$TERM_IN") python3 -" > "$TMP/vm.json" <<'PY'
 import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
@@ -853,7 +853,15 @@ import json, os, sys
 try:
     vm = json.load(open(sys.argv[1]))
 except Exception:
-    print("  (could not read the VM result)"); raise SystemExit
+    vm = None
+# fix 97 — the VM probe is the ONLY evidence about Jellyfin. If it produced no
+# data at all (ssh failed, sudo refused, the remote python died), "no base
+# answered" is NOT proof that Jellyfin is down: the probe never ran. Say that
+# instead, and stop here so the file/item lines below cannot lie either.
+# A probe that DID answer and found no base keeps the container message.
+if not isinstance(vm, dict):
+    print("  [note] media-vm probe returned no data (ssh/root prerequisites?) — Jellyfin was NOT probed")
+    raise SystemExit
 if vm.get("base") is None:
     print("  Jellyfin is not answering on %s:8096 — check the container"
           % os.environ.get("VM_IP", "127.0.0.1"))

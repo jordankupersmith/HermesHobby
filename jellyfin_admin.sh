@@ -79,7 +79,7 @@ fi
 
 # JF_PROBE_BASES: Jellyfin base-URL candidates, VM bind first then loopback
 # (the compose file pins the published port to ${VM_IP} — see site.env).
-JF_PROBE_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096" \
+JF_PROBE_BASES="http://${VM_IP}:8096,http://127.0.0.1:8096"
 ssh "${K[@]}" -o ConnectTimeout=15 "$VM" \
     "sudo env JF_PROBE_BASES=$(printf %q "$JF_PROBE_BASES") JF_ACTION=$(printf %q "$ACTION") JF_NEWNAME=$(printf %q "$NEWNAME") JF_APPLY=$APPLY JF_OUTPUT=$(printf %q "${JF_OUTPUT:-}") python3 -" <<'PY'
 import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time

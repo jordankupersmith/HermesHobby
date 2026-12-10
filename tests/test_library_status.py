@@ -19,8 +19,15 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import prefix_probe as pp  # noqa: E402
+
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    "..", "library_status.sh")
+
+# A private scratch directory for the fix-97 probe (a stub `ssh` and the
+# script's own probe command). Nothing is written into the working tree.
+PROBE_TMP = tempfile.mkdtemp(prefix="ls-probe-")
 
 # Site values (M2 batch B2): no real LAN value lives in this file. The
 # fixtures stand in for the VM's own answers, so the VM IP comes from the
@@ -425,6 +432,64 @@ check("still prints the no-torrent line",
       "no torrent matching" in r.stdout, r.stdout)
 check("points at the queue row",
       "queue has a row for movieId 5" in r.stdout, r.stdout)
+
+print("\n== fix 97: the VM probe assignment is not a command prefix ==")
+# The live bug of 2026-12-10: `LS_BASES="..." \` prefixed the ssh command, so
+# the ARGUMENT LIST ("sudo env LS_BASES=$(printf %q "$LS_BASES") ...") was
+# expanded BEFORE the prefix assignment existed -> `$LS_BASES` was unset ->
+# "LS_BASES: unbound variable" under `set -u`, the value arrived EMPTY and the
+# script then cried "Jellyfin is not answering". The fix hoists the
+# assignment onto its own statement.
+LS_SRC = open(SRC).read()
+check("library_status.sh assigns LS_BASES on its own line",
+      re.search(r"(?m)^LS_BASES=.*[^\\]\s*$", LS_SRC) is not None)
+check("library_status.sh has no LS_BASES command-prefix assignment",
+      re.search(r"(?m)^LS_BASES=.*\\\s*$", LS_SRC) is None)
+
+print("\n== fix 97: the script's own ssh probe survives `set -u` ==")
+rc, pout, perr, sargs = pp.run_probe(
+    LS_SRC, "LS_BASES",
+    setup='VM_IP=127.0.0.1\nTERM_IN="probe test"\nK=(-o BatchMode=yes)\n'
+          'VM="stub@127.0.0.1"\nTMP="%s"\n' % PROBE_TMP)
+check("the probe does not raise an unbound-variable error",
+      "unbound variable" not in perr, perr[-300:])
+check("the probe exits cleanly", rc == 0, rc)
+check("ssh received a NON-EMPTY LS_BASES",
+      pp.env_value(sargs, "LS_BASES").startswith("http"),
+      sargs[-300:])
+check("ssh received both Jellyfin base URLs",
+      "127.0.0.1:8096" in pp.env_value(sargs, "LS_BASES"),
+      pp.env_value(sargs, "LS_BASES"))
+check("ssh received the search term",
+      "probe" in pp.env_value(sargs, "LS_TERM"), sargs[-300:])
+
+print("\n== fix 97: a probe with no data is not reported as 'Jellyfin is down' ==")
+d = tempfile.mkdtemp()
+empty = os.path.join(d, "vm.json")
+open(empty, "w").close()          # empty file: ssh died, no probe output
+r = run(block('vm.get("base") is None'), [empty])
+check("an empty probe says the probe returned no data",
+      "probe returned no data" in r.stdout, r.stdout + r.stderr[-200:])
+check("an empty probe does NOT claim Jellyfin is down",
+      "not answering" not in r.stdout, r.stdout)
+check("an empty probe does NOT claim the file is missing",
+      "no matching file" not in r.stdout, r.stdout)
+junk = os.path.join(d, "junk.json")
+open(junk, "w").write("{not json at all")
+r = run(block('vm.get("base") is None'), [junk])
+check("an unparseable probe says the probe returned no data",
+      "probe returned no data" in r.stdout, r.stdout + r.stderr[-200:])
+check("an unparseable probe does NOT claim Jellyfin is down",
+      "not answering" not in r.stdout, r.stdout)
+missing = os.path.join(d, "gone.json")
+r = run(block('vm.get("base") is None'), [missing])
+check("a missing probe file says the probe returned no data",
+      "probe returned no data" in r.stdout, r.stdout + r.stderr[-200:])
+r = run(block('vm.get("base") is None'), [write_json(d, "null.json", {"base": None})])
+check("a probe that RAN and found no base still says Jellyfin is down",
+      "not answering" in r.stdout, r.stdout)
+check("a probe that ran never prints the no-data note",
+      "probe returned no data" not in r.stdout, r.stdout)
 
 print("\n%s" % ("ALL PASS" if not fails else "%d FAILURE(S)" % fails))
 sys.exit(1 if fails else 0)

@@ -8,6 +8,9 @@ sqlite file, and time.sleep(10) -> 0.05 so the scan poll finishes quickly.
 import json, os, re, sqlite3, subprocess, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import prefix_probe as pp  # noqa: E402
+
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    "..", "jellyfin_admin.sh")
 TOKEN = "deadbeefcafe1234567890"
@@ -234,6 +237,33 @@ check("names the source it used", "source: /Users/u-1/Items" in r.stdout)
 check("still reports the Spanish streams", "verdict: 2 Spanish" in r.stdout)
 check("does not claim the library is empty", "returned no movies" not in r.stdout)
 srv.shutdown()
+
+print("\n== fix 97: the VM probe assignment is not a command prefix ==")
+# The live bug of 2026-12-10 (same shape in library_status.sh): the
+# `JF_PROBE_BASES="..." \` prefix assignment is applied to the ssh command's
+# environment AFTER the command line is expanded, so the argument list
+# ("sudo env JF_PROBE_BASES=$(printf %q "$JF_PROBE_BASES") ...") was expanded
+# in the PARENT shell, where JF_PROBE_BASES did not exist yet -> "unbound
+# variable" under `set -u`, and the remote probe got an EMPTY base list.
+JF_SRC = open(SRC).read()
+check("jellyfin_admin.sh assigns JF_PROBE_BASES on its own line",
+      re.search(r"(?m)^JF_PROBE_BASES=.*[^\\]\s*$", JF_SRC) is not None)
+check("jellyfin_admin.sh has no JF_PROBE_BASES command-prefix assignment",
+      re.search(r"(?m)^JF_PROBE_BASES=.*\\\s*$", JF_SRC) is None)
+
+print("\n== fix 97: the script's own ssh probe survives `set -u` ==")
+rc, pout, perr, sargs = pp.run_probe(
+    JF_SRC, "JF_PROBE_BASES",
+    setup='VM_IP=127.0.0.1\nACTION="--show"\nNEWNAME=""\nAPPLY=0\n'
+          'K=(-o BatchMode=yes)\nVM="stub@127.0.0.1"\n')
+check("the probe does not raise an unbound-variable error",
+      "unbound variable" not in perr, perr[-300:])
+check("the probe exits cleanly", rc == 0, rc)
+check("ssh received a NON-EMPTY JF_PROBE_BASES",
+      pp.env_value(sargs, "JF_PROBE_BASES").startswith("http"), sargs[-300:])
+check("ssh received both Jellyfin base URLs",
+      "127.0.0.1:8096" in pp.env_value(sargs, "JF_PROBE_BASES"),
+      pp.env_value(sargs, "JF_PROBE_BASES"))
 
 print("\n%s" % ("ALL PASS" if not fails else "%d FAILURE(S)" % fails))
 sys.exit(1 if fails else 0)
