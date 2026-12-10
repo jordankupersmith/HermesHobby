@@ -470,8 +470,12 @@ class Phase8BackupTests(unittest.TestCase):
         out = self.extract(self.archive())
         bundle = os.path.join(out, "repo", "systembuild-repo.bundle")
         self.assertTrue(os.path.exists(bundle), "repo bundle missing from archive")
-        self.assertEqual(subprocess.run(["git", "bundle", "verify", bundle],
-                                        capture_output=True).returncode, 0)
+        # cwd=self.repo + safe.directory=*: run as root, a verify from the
+        # user-owned project repo would hit "dubious ownership" and leak into
+        # this assertion. The scratch repo is owned by whoever runs the suite.
+        v = subprocess.run(["git", "-c", "safe.directory=*", "bundle", "verify", bundle],
+                           cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(v.returncode, 0, v.stderr)
         # The create failure path must surface git's stderr, not hide it.
         self.assertNotIn("git bundle create failed", p.stdout + p.stderr)
 
