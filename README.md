@@ -33,7 +33,15 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the diagram and
 | 5 | Media VM (KVM `media-vm`) and Docker Compose media stack, VPN kill switch, normalizer (`phase5_apply.sh`) | done |
 | 6 | Telegram media assistant (`phase6_apply.sh`, `/opt/media-assistant`) | done |
 | 7 | End-to-end integration tests and operations runbook (`phase7_apply.sh`) | done |
-| 8 | Documentation truth pass, licensing, backup, public release | in progress |
+| 8 | Documentation truth pass, licensing, backup, public release | done |
+
+The build is complete and released as **`v1.0.0`** (2026-12-10):
+
+- Phases 0–8 are delivered, and the live gates are green on the production host
+  (`phase5_diag.sh`, `phase7_apply.sh`, `phase7_diag.sh`, `phase8_diag.sh`, each
+  `VERIFY_FAILS=0`).
+- Backups are encrypted and copied offsite, and the first archive passed its
+  verify and restore checks.
 
 Phase 5 includes the Jellyfin 12.4 upgrade (for the Tizen TV client),
 Bazarr for Latin-American Spanish subtitles, and the media normalizer, which

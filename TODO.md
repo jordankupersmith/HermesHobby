@@ -10,7 +10,7 @@ only tracks *what is left*, so nothing depends on a chat scrollback.
 > (`Dashboard → Devices`) *before* touching codecs, transcoding, discovery or
 > firewall rules — that mismatch is silent in the server log.
 
-Last updated: **2026-11-18**.
+Last updated: **2026-12-10**.
 
 ---
 
@@ -700,9 +700,30 @@ qBt API key) to that same harvest when Phase 6 starts. Never echo values.
       - **Files:** `media_assistant.py` (`mark_ready`, `bazarr_subtitle_status`, state-machine loop, new `SUBTITLE_GRACE_SECONDS`); `tests/test_media_assistant.py` (pending sub → no notice; Bazarr finished → one notice with final status; never-found + timeout → exactly one notice; restart idempotence); add the key to `media-assistant.env.example` if introduced.
       - **Acceptance:** unit tests cover the cases above; live notice is delayed until subtitle processing ends and is still sent exactly once.
 
-## Phase 8 — IN PROGRESS (2026-12-04)
+## Phase 8 — DONE (2026-12-10, released as `v1.0.0`)
 
 Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
+
+- [x] **Release `v1.0.0` — 2026-12-10.** Live gates green on the production host:
+      `phase5_diag.sh`, `phase7_apply.sh` and `phase7_diag.sh` (incl. no live secret
+      in tracked files or history), and `phase8_diag.sh` → `VERIFY_FAILS=0`. First
+      encrypted backup archived, `--verify` and `--restore-check` passed, and the
+      offsite copy on the Mac verified. Repo renamed to `HermesHobby`; history
+      redacted (M4).
+- [x] **Phase 8 build items are closed** (P8-A6 as written, P8-A7, P8-C1, P8-D3,
+      P8-M2 batches A/B1/B2/B3, M5 regressions and the diag sudo fix). P8-A5's
+      registry digest re-check (manual §12c) is still an owner-run item; it is not
+      claimed done here.
+- [ ] **Post-1.0.0 follow-up: VM-side backup coverage.** `/var/lib/media-rename`,
+      `/var/lib/media-research` and `/etc/media-research.env` live inside `media-vm`,
+      so the host-side collector records them as "source absent". Add VM-side
+      collection and tests.
+- [ ] **Move the pre-rewrite git bundle to the backup destination.** The bundle is at
+      `/tmp/opencode/pre-rewrite/` and is not yet under `/var/backups/systembuild/`.
+- [ ] **Confirm the backup passphrase is in the password manager.** The archive is
+      unrecoverable without it. Not yet confirmed.
+- [ ] **Telegram "movie ready" notice waits for subtitle processing** — see
+      *Open — assistant / notifications* (PLANNED, not implemented).
 
 - [x] **P8-A7 — repo-level hardening: M5 + L1/L2/L3 (offline).**
       - **M5** — `phase1_apply.sh` step 1 (`cp ~/.opencode/plan/PROJECT_MEMORY.md`)
