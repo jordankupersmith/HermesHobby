@@ -404,15 +404,15 @@ PY
         integ="$(printf '%s\n' "$out" | head -n1)"
         stage="$(printf '%s\n' "$out" | tail -n1)"
         if [ "$integ" != "ok" ]; then
-            vm_ssh "sudo rm -f -- $(rq "$stage")" >/dev/null 2>&1 || true
+            vm_ssh "sudo rm -f -- $(rq "$stage")" </dev/null >/dev/null 2>&1 || true
             die "VM-side PRAGMA integrity_check failed for $rel: $integ"
         fi
         mkdir -p -- "$pay/$(dirname "$rel")"
-        if ! vm_ssh "sudo cat -- $(rq "$stage")" > "$pay/$rel"; then
-            vm_ssh "sudo rm -f -- $(rq "$stage")" >/dev/null 2>&1 || true
+        if ! vm_ssh "sudo cat -- $(rq "$stage")" </dev/null > "$pay/$rel"; then
+            vm_ssh "sudo rm -f -- $(rq "$stage")" </dev/null >/dev/null 2>&1 || true
             die "could not stream safe DB copy back from media-vm: $rel"
         fi
-        vm_ssh "sudo rm -f -- $(rq "$stage")" >/dev/null 2>&1 || true
+        vm_ssh "sudo rm -f -- $(rq "$stage")" </dev/null >/dev/null 2>&1 || true
         [ -s "$pay/$rel" ] || die "empty DB copy received for $rel"
         sqlite_integrity_check "$pay/$rel"   # local double-check
         n=$((n + 1))

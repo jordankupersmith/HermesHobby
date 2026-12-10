@@ -95,7 +95,11 @@ if name == "ssh":
         if "python3 -" in text:
             data = rewrite(sys.stdin.buffer.read().decode()).encode()
             sys.exit(subprocess.run(["bash", "-c", text], input=data).returncode)
-        sys.exit(subprocess.run(["bash", "-c", text]).returncode)
+        # Real ssh drains and forwards local stdin to the remote command even
+        # when that command ignores it; consume stdin here too so the harness
+        # reproduces the "ssh ate the DB list" bug it guards against.
+        data = sys.stdin.buffer.read()
+        sys.exit(subprocess.run(["bash", "-c", text], input=data).returncode)
     if host == MAC:
         if os.environ.get("MAC_FAIL") == "1":
             refuse()
@@ -200,6 +204,11 @@ class Phase8BackupTests(unittest.TestCase):
         write(os.path.join(cfg, "cache", "top.bin"), "TOP-CACHE-PAYLOAD\n")
         self.make_db(os.path.join(cfg, "jellyfin", "data", "jellyfin.db"), rows=3, wal=True)
         self.make_db(os.path.join(cfg, "jellyfin", "cache", "cache.db"), rows=1, wal=False)
+        # Second/third VM service DBs: the safe-copy loop must handle every
+        # entry in vm_dbs.list, not just the first one (regression: ssh used to
+        # consume the remaining list lines as its stdin).
+        self.make_db(os.path.join(cfg, "radarr", "radarr.db"), rows=4, wal=False)
+        self.make_db(os.path.join(cfg, "sonarr", "sonarr.db"), rows=5, wal=False)
         os.makedirs(os.path.join(self.fake, "tmp"), exist_ok=True)
 
         write(os.path.join(self.host, "etc", "media-vm", "deploy_ed25519"),
@@ -305,9 +314,23 @@ class Phase8BackupTests(unittest.TestCase):
         p = self.apply()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("safe-copied VM DB: config/jellyfin/data/jellyfin.db", p.stdout)
+        # Regression: every VM DB in the list must be safe-copied. The old bug
+        # had ssh consume the remaining lines of vm_dbs.list as stdin, so the
+        # loop stopped after the first DB (only jellyfin.db was collected).
+        for rel, rows in (("config/jellyfin/data/jellyfin.db", 3),
+                          ("config/radarr/radarr.db", 4),
+                          ("config/sonarr/sonarr.db", 5)):
+            self.assertIn("safe-copied VM DB: %s" % rel, p.stdout,
+                          "every listed VM DB must be safe-copied, not just the first")
         out = self.extract(self.archive())
+        for rel, rows in (("config/jellyfin/data/jellyfin.db", 3),
+                          ("config/radarr/radarr.db", 4),
+                          ("config/sonarr/sonarr.db", 5)):
+            db = os.path.join(out, *rel.split("/"))
+            self.assertEqual(self.db_integrity(db), "ok", rel)
+            self.assertEqual(self.db_rows(db), rows,
+                             "%s: safe-copied rows missing" % rel)
         vm_db = os.path.join(out, "config", "jellyfin", "data", "jellyfin.db")
-        self.assertEqual(self.db_integrity(vm_db), "ok")
         self.assertEqual(self.db_rows(vm_db), 3,
                          "rows that exist only in the -wal file must survive (SQLite backup, not cp)")
         host_db = os.path.join(out, "var", "lib", "media-assistant", "requests.db")
