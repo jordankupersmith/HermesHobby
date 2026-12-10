@@ -369,6 +369,7 @@ for root, dirs, files in os.walk("/data/config"):
 PY
     vm_ssh "sudo python3 -" < "$WORK/listdbs.py" > "$WORK/vm_dbs.list" \
         || die "could not list SQLite databases on media-vm"
+    log "found $(wc -l < "$WORK/vm_dbs.list") SQLite candidate(s) on media-vm"
     cat > "$WORK/stagedb.py" <<'PY'
 import os, sqlite3, sys, tempfile
 os.umask(0o077)
@@ -436,10 +437,20 @@ collect_repo_bundle() {  # $PAY
     local pay="$1"
     [ -d "$REPO_DIR/.git" ] || die "repo not found (no .git): $REPO_DIR"
     mkdir -p "$pay/repo"
-    git -C "$REPO_DIR" bundle create "$pay/repo/systembuild-repo.bundle" --all \
-        >/dev/null 2>&1 || die "git bundle create failed for $REPO_DIR"
-    git -C "$REPO_DIR" bundle verify "$pay/repo/systembuild-repo.bundle" >/dev/null 2>&1 \
-        || die "git bundle verify failed immediately after create"
+    # safe.directory: --apply runs as root while $REPO_DIR is owned by the site
+    # user; git otherwise refuses with "detected dubious ownership". This is a
+    # read-only trust flag scoped to these two commands — it does not weaken
+    # any other check. stderr is kept so a failure names its real cause.
+    if ! git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" bundle create \
+            "$pay/repo/systembuild-repo.bundle" --all \
+            >"$WORK/git.out" 2>"$WORK/git.err"; then
+        die "git bundle create failed for $REPO_DIR: $(tail -c 400 "$WORK/git.err")"
+    fi
+    if ! git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" bundle verify \
+            "$pay/repo/systembuild-repo.bundle" \
+            >"$WORK/git.out" 2>"$WORK/git.err"; then
+        die "git bundle verify failed immediately after create: $(tail -c 400 "$WORK/git.err")"
+    fi
     log "collected repo bundle: $REPO_DIR (committed state only; uncommitted edits are NOT captured)"
 }
 

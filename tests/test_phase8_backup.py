@@ -432,6 +432,26 @@ class Phase8BackupTests(unittest.TestCase):
         self.assertIn("another backup run holds", p.stdout + p.stderr)
         self.assertEqual(self.archives(), [], "a refused run must not write an archive")
 
+    def test_repo_bundle_collected_and_script_uses_safe_directory(self):
+        # The --apply run under the TEST HOOK executes as the invoking user, so
+        # this only exercises the plumbing, not real root-vs-user ownership;
+        # the safe.directory flag is a no-op there. This assertion pins the
+        # flag itself (mutation-proof: removing it from the source must fail).
+        with open(SCRIPT) as fh:
+            src = fh.read()
+        self.assertIn("-c safe.directory=", src,
+                      "phase8_backup.sh must pass -c safe.directory to git "
+                      "(root runs against a user-owned repo)")
+        p = self.apply()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = self.extract(self.archive())
+        bundle = os.path.join(out, "repo", "systembuild-repo.bundle")
+        self.assertTrue(os.path.exists(bundle), "repo bundle missing from archive")
+        self.assertEqual(subprocess.run(["git", "bundle", "verify", bundle],
+                                        capture_output=True).returncode, 0)
+        # The create failure path must surface git's stderr, not hide it.
+        self.assertNotIn("git bundle create failed", p.stdout + p.stderr)
+
 
 # ----------------------------------------------------------------------------
 if __name__ == "__main__":
