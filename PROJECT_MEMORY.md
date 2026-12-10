@@ -621,4 +621,63 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
   as the owner re-runs them from the checkout. **Still owner-run:** re-run
   `sudo bash library_status.sh "<title>"` on the live host — the media-vm /
   Jellyfin section now actually probes (see `TODO.md`).
+- **2026-12-10 FIX 98 — the assistant asked Radarr for a film Radarr already
+  had, and it silently swallowed both a duplicate add and a title TMDB does
+  not know.** Two live defects, one row each, both proven from the assistant
+  journal and its SQLite DB: (a) `WARN Radarr lookup for 'consumidor final' ->
+  200 (no result)` — the title is not in TMDB yet, the row stayed
+  `state='requested'` and expired 48 h later with no explanation, and nothing
+  was ever added; (b) `WARN Radarr POST /api/v3/movie 'Un novio para mi mujer'
+  -> 400` — that film was **already in the library** as `radarrId=9` (an
+  earlier request, row 6), because `radarr_add()` POSTed without checking
+  `/api/v3/movie` for an existing `tmdbId` and discarded Radarr's response
+  body, so the duplicate request failed silently and also expired.
+  **(A) Idempotent add.** `radarr_add()` now returns an explicit
+  `(radarr_id, status)` with `status ∈ {added, existing, existing_unmonitored,
+  notfound, failed}`; `add_to_arr()` returns `(ids, status)` and every call
+  site was updated. After a successful lookup and **before** any POST the
+  library is read (`GET /api/v3/movie`) and the movie with the same `tmdbId`
+  is reused: nothing is POSTed, the existing `id` becomes the row's
+  `radarr_id`, and the journal says `Radarr already has %r (radarrId=%s) — not
+  re-adding`. **The `monitored` flag of an existing movie is NEVER changed** —
+  films the owner deliberately un-monitored to free disk space (see
+  `AGENTS.md`, rule 2b) must not be silently re-armed by a family re-request,
+  so an un-monitored duplicate is reported as "in the library but not watched"
+  and left untouched. Only the `added` path behaves as before. **(B) Honest
+  reply on a lookup miss.** A lookup that returns no record now produces a
+  clear Spanish answer — «No encontré «X» en TMDB todavía. Vuelve a pedirla
+  cuando esté publicada.» — and the row becomes the new **terminal state
+  `notfound`** (the row is KEPT so the operator can see what was requested).
+  `db_active()` excludes `notfound` (`state NOT IN
+  ('ready','expired','removed','notfound')`), `process_request()` returns
+  immediately for it, the 6 h "sin resultados" nudge and the 48 h expiry sweep
+  skip it, `mark_ready()` ignores it and `reconcile_expired_movies()` never
+  touches it. **(C) Diagnosable rejections.** A non-2xx `POST` (Radarr,
+  Sonarr, Lidarr) now logs the response body tail — `arr_error_tail()`, one
+  line, ≤300 chars, no headers and no API key — so a future 400 says *why*;
+  `log()` still redacts every known secret. **Tests:**
+  `tests/test_media_assistant.py` grew 14 scenarios (121 total, all green):
+  duplicate monitored (no POST, `radarr_id=9`, the requester is not told the
+  title was not found), duplicate unmonitored (no POST **and** no PUT/PATCH/
+  DELETE, the reply says it is in the library but not monitored, the row does
+  not become `notfound`), lookup miss (the reply names TMDB, the row is
+  `notfound`, `db_active()` excludes it, and the 6 h/48 h sweeps and the
+  reconciler leave it alone), and the validation-error body in the warning
+  log. **Mutation-tested (9 mutations, each detected, restore proven by
+  `md5sum -c`):** dropping `notfound` from `db_active()`, removing the
+  `process_request` guard, restoring the 48 h sweep to `state not in
+  ("ready",)`, skipping the library lookup before the POST, dropping the
+  rejection body from the log, dropping the `notfound` reply/state, dropping
+  the un-monitored reply, dropping the `mark_ready` guard and dropping the
+  300-char cap of the error tail. **Gates:** `python3 -m py_compile
+  media_assistant.py` clean; `tests/test_media_assistant.py` 121 tests,
+  `VERIFY_FAILS=0`; `tests/test_phase7_e2e.py` (it asserts the add payload),
+  `tests/test_media_remove.py` and `tests/test_library_status.py` ALL PASS;
+  `phase6_guardrail_test.sh`, `phase7_guardrail_test.sh` and
+  `phase8_guardrail_test.sh` `VERIFY_FAILS=0`. **Install still pending
+  (owner-run):** the canonical copy `/usr/local/sbin/phase6/media_assistant.py`
+  is now stale, so `phase7_apply.sh` V1 (byte-match against the working tree)
+  fails until `sudo bash phase6_step1_install.sh` is re-run and the assistant
+  is restarted (`sudo bash phase6_apply.sh` does the `systemctl restart
+  media-assistant.service`).
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

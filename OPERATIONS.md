@@ -238,6 +238,35 @@ optional best-effort keys that stay commented until populated. To see which
 keys the live file has, by **name only**:
 `sudo cut -d= -f1 /opt/media-assistant/.env`.
 
+### 3.8a Assistant request states
+
+Every request row in `/var/lib/media-assistant/requests.db` carries a `state`.
+The states are `requested` → `found` → `downloading` → `preparing` → `ready`,
+plus the terminal states:
+
+| terminal state | meaning | who wrote it |
+|---|---|---|
+| `ready` | the film/series is playable on the TV (normalized, subtitles checked) | the assistant |
+| `expired` | 48 h passed without the title being ready; the chat stops tracking it | the assistant |
+| `removed` | the owner deleted the title through `media_remove.sh` | the operator |
+| `notfound` | the *arr lookup returned **no record** for the title (it is not in TMDB yet) | the assistant (fix 98) |
+
+`notfound` is **terminal and permanent**: the row is kept (the operator can
+still see what was asked for) but it is excluded from the active set, it never
+receives the 6 h "sin resultados aún" nudge, it is never expired by the 48 h
+sweep and it is never reconciled to `ready`. The requester is told plainly
+(«No encontré «X» en TMDB todavía. Vuelve a pedirla cuando esté publicada.»).
+When TMDB publishes the title, the request has to be made again.
+
+Two more rules the assistant follows (fix 98):
+
+- **Adding a film is idempotent.** Before adding, the assistant reads the
+  Radarr library; if the film is already there (same TMDB id) nothing is
+  added, the existing entry is reused and the request keeps tracking it.
+- **The assistant never changes `monitored`.** A film the owner deliberately
+  un-monitored (disk space) stays un-monitored; the requester is told the film
+  is in the library but not watched. The assistant never re-arms a download.
+
 ### 3.9 `media_remove.sh` — remove one movie safely
 
 Never delete a library file with a bare `rm`. This script removes a movie only

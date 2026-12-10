@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS media_requests (
     radarr_id           INTEGER,
     sonarr_id           INTEGER,
     lidarr_id           INTEGER,
-    state               TEXT NOT NULL DEFAULT 'requested',  -- terminal: ready|expired|removed
+    state               TEXT NOT NULL DEFAULT 'requested',  -- terminal: ready|expired|removed|notfound
     release_name        TEXT,
     media_path          TEXT,
     created_at          TEXT NOT NULL,
@@ -340,16 +340,22 @@ def db_get(req_id):
 
 
 def db_active():
-    """Requests not in a terminal state (ready / expired / removed).
+    """Requests not in a terminal state (ready / expired / removed / notfound).
 
     ``removed`` is a permanent, operator-driven terminal state written by
     media_remove.sh. It must be excluded here: otherwise a later sweep would
     re-process the row, flip it back to ``ready`` and re-announce it (B3 / D3).
+
+    ``notfound`` is a permanent, operator-visible terminal state written when
+    the *arr lookup returns no record for the title (the title is not in TMDB
+    yet). The row is kept so the operator can see what was requested, but it
+    must not masquerade as pending: the 6 h "sin resultados" nudge, the 48 h
+    expiry sweep and the expired-movie reconciler all leave it alone.
     """
     with db_with() as c:
         rows = c.execute(
             "SELECT * FROM media_requests WHERE state NOT IN "
-            "('ready','expired','removed') ORDER BY id").fetchall()
+            "('ready','expired','removed','notfound') ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
 
@@ -555,6 +561,16 @@ def find_torrent(torrents, req):
 
 _RADARR_QP_CACHE = {"id": None, "ts": 0}
 
+# Outcome of an *arr add. The contract is explicit because the caller has to
+# tell "added now", "it was already there", "it was already there but is not
+# monitored" and "we could not find the title" apart — they need different
+# replies and different row states.
+ADD_ADDED = "added"                       # new movie created in Radarr
+ADD_EXISTING = "existing"                 # already in the library, monitored
+ADD_EXISTING_UNMONITORED = "existing_unmonitored"   # already there, monitored=false
+ADD_NOTFOUND = "notfound"                 # the lookup returned no record
+ADD_FAILED = "failed"                     # transport/API error
+
 
 def radarr_quality_profile_id():
     """Use the SINGLE distinct qualityProfileId the library's movies use.
@@ -590,21 +606,112 @@ def radarr_quality_profile_id():
     return None
 
 
+def arr_error_tail(body, limit=300):
+    """One-line, length-capped tail of an *arr error body.
+
+    Radarr answers a rejected add with a validation payload
+    (``[{"errorMessage": "This movie has already been added"}]``); without it
+    a 400 is invisible and the request just expires. Validation text carries no
+    secret, and ``log()`` still redacts the known secrets. Headers and the API
+    key are never part of the tail.
+    """
+    if body is None:
+        return ""
+    if isinstance(body, (dict, list)):
+        try:
+            text = json.dumps(body, ensure_ascii=False)
+        except Exception:
+            text = str(body)
+    else:
+        text = str(body)
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return text
+
+
+def radarr_library():
+    """(status, movies) of the Radarr library. Never raises."""
+    st, movies = arr_get(CFG["RADARR_URL"], CFG["RADARR_API_KEY"],
+                          "/api/v3/movie")
+    if st != 200 or not isinstance(movies, list):
+        return st, []
+    return st, movies
+
+
+def radarr_find_by_tmdb(tmdb_id):
+    """The library movie whose tmdbId equals ``tmdb_id``, or None.
+
+    Radarr itself refuses a duplicate add with HTTP 400 and no useful context,
+    so the library is consulted *before* POSTing. A read failure returns "no
+    existing movie" on purpose: the caller then falls through to the POST,
+    which either succeeds or fails with a logged reason — it never silently
+    drops the request.
+    """
+    if tmdb_id is None:
+        return None
+    st, movies = radarr_library()
+    if st != 200:
+        log("warn", "Radarr library read -> %s; cannot check for an existing "
+                    "movie with tmdbId=%s", st, tmdb_id)
+        return None
+    want = str(tmdb_id)
+    for m in movies:
+        if not isinstance(m, dict):
+            continue
+        cur = m.get("tmdbId")
+        if cur is not None and str(cur) == want:
+            return m
+    return None
+
+
 def radarr_add(query, year, quality_profile_id):
+    """Add a movie to Radarr. Returns (radarr_id, status).
+
+    ``status`` is one of ADD_ADDED / ADD_EXISTING / ADD_EXISTING_UNMONITORED /
+    ADD_NOTFOUND / ADD_FAILED, so the caller can tell a fresh add from a
+    duplicate and from a title Radarr does not know.
+
+    Idempotence: the library is the source of truth. When the movie is already
+    there (same tmdbId) nothing is POSTed and the existing id is reused. The
+    ``monitored`` flag of an existing movie is NEVER changed: films that were
+    deliberately un-monitored (disk-space decisions taken by the owner) must
+    not be silently re-armed by a family re-request.
+    """
     st, results = arr_get(
         CFG["RADARR_URL"], CFG["RADARR_API_KEY"],
         "/api/v3/movie/lookup?" + urllib.parse.urlencode({"term": query}))
-    if st != 200 or not isinstance(results, list) or not results:
-        log("warn", "Radarr lookup for %r -> %s (no result)", query, st)
-        return None
+    if st != 200:
+        log("warn", "Radarr lookup for %r -> %s (error)", query, st)
+        return None, ADD_FAILED
+    if not isinstance(results, list) or not results:
+        # TMDB has no record of this title (yet). The requester is told so
+        # instead of waiting for a download that will never start.
+        log("warn", "Radarr lookup for %r -> 200 (no result)", query)
+        return None, ADD_NOTFOUND
     rec = results[0]
     title = rec.get("title")
     rec_year = rec.get("year")
+    tmdb_id = rec.get("tmdbId")
+
+    # Idempotence first: an existing movie needs no quality profile and must
+    # never be re-added.
+    existing = radarr_find_by_tmdb(tmdb_id)
+    if existing:
+        rid = existing.get("id")
+        if existing.get("monitored"):
+            log("info", "Radarr already has %r (radarrId=%s) — not re-adding",
+                title, rid)
+            return rid, ADD_EXISTING
+        log("info", "Radarr already has %r (radarrId=%s) but it is not "
+                    "monitored — leaving it untouched", title, rid)
+        return rid, ADD_EXISTING_UNMONITORED
+
     if quality_profile_id is None:
         log("warn", "Radarr: not adding %r — quality profile ambiguous", title)
-        return None
+        return None, ADD_FAILED
     payload = {
-        "tmdbId": rec.get("tmdbId"),
+        "tmdbId": tmdb_id,
         "title": title,
         "year": rec_year,
         "qualityProfileId": quality_profile_id,
@@ -616,11 +723,12 @@ def radarr_add(query, year, quality_profile_id):
     st2, out = arr_post(CFG["RADARR_URL"], CFG["RADARR_API_KEY"],
                         "/api/v3/movie", payload)
     if st2 not in (200, 201):
-        log("warn", "Radarr POST /api/v3/movie %r -> %s", title, st2)
-        return None
+        log("warn", "Radarr POST /api/v3/movie %r -> %s: %s", title, st2,
+            arr_error_tail(out))
+        return None, ADD_FAILED
     rid = (out or {}).get("id")
     log("info", "Radarr added movie %r (radarrId=%s)", title, rid)
-    return rid
+    return rid, ADD_ADDED
 
 
 def radarr_movie(radarr_id):
@@ -671,7 +779,8 @@ def sonarr_add(query, year, season):
     st2, out = arr_post(CFG["SONARR_URL"], CFG["SONARR_API_KEY"],
                         "/api/v3/series", payload)
     if st2 not in (200, 201):
-        log("warn", "Sonarr POST /api/v3/series %r -> %s", title, st2)
+        log("warn", "Sonarr POST /api/v3/series %r -> %s: %s", title, st2,
+            arr_error_tail(out))
         return None
     sid = (out or {}).get("id")
     log("info", "Sonarr added series %r (sonarrId=%s, season=%s)",
@@ -712,7 +821,8 @@ def lidarr_add(query, year):
     st2, out = arr_post(CFG["LIDARR_URL"], CFG["LIDARR_API_KEY"],
                         "/api/v1/artist", payload)
     if st2 not in (200, 201):
-        log("warn", "Lidarr POST /api/v1/artist %r -> %s", name, st2)
+        log("warn", "Lidarr POST /api/v1/artist %r -> %s: %s", name, st2,
+            arr_error_tail(out))
         return None
     aid = (out or {}).get("id")
     log("info", "Lidarr added artist %r (lidarrId=%s)", name, aid)
@@ -1041,8 +1151,16 @@ def parse_query(text):
 
 
 def add_to_arr(req):
-    """Attempt to add a request to the relevant *arr app. Returns dict of ids."""
+    """Attempt to add a request to the relevant *arr app.
+
+    Returns ``(ids, status)``: ``ids`` is the dict of *arr ids that were
+    obtained (possibly empty) and ``status`` is the outcome of the add
+    (ADD_ADDED / ADD_EXISTING / ADD_EXISTING_UNMONITORED / ADD_NOTFOUND /
+    ADD_FAILED). The caller needs the status to decide what the requester is
+    told and what state the row ends up in.
+    """
     ids = {}
+    status = ADD_FAILED
     mt = req["media_type"]
     q = req.get("title") or req.get("query") or ""
     year = req.get("year")
@@ -1050,20 +1168,67 @@ def add_to_arr(req):
     try:
         if mt == "movie":
             qp = radarr_quality_profile_id()
-            rid = radarr_add(q, year, qp)
+            rid, status = radarr_add(q, year, qp)
             if rid:
                 ids["radarr_id"] = rid
         elif mt == "tv":
             sid = sonarr_add(q, year, season)
             if sid:
                 ids["sonarr_id"] = sid
+                status = ADD_ADDED
         elif mt == "music":
             aid = lidarr_add(q, year)
             if aid:
                 ids["lidarr_id"] = aid
+                status = ADD_ADDED
     except Exception as e:  # noqa: BLE001
         log("warn", "add_to_arr %s %r failed: %r", mt, q, e)
-    return ids
+        status = ADD_FAILED
+    return ids, status
+
+
+def apply_add_result(req, ids, status):
+    """Store the outcome of an *arr add on the request row and tell the chat.
+
+    * ADD_NOTFOUND — the title is not in TMDB yet. The row becomes the
+      terminal state ``notfound`` (kept, so the operator can see what was
+      asked for) and the requester is told plainly that nothing will be
+      downloaded, instead of waiting for a download that never starts.
+    * ADD_EXISTING_UNMONITORED — the film is in the library but was
+      deliberately un-monitored. The row keeps tracking the existing entry and
+      the requester is told the film is there but not watched. The Radarr
+      entry is NEVER modified.
+    * ADD_EXISTING — the film was already there and is monitored: the normal
+      tracking and notifications continue on the existing entry.
+    """
+    req_id = req["id"]
+    chat_id = req.get("chat_id")
+    title = req.get("title") or req.get("query") or "?"
+    disp = md_escape(title)
+    if ids:
+        db_update(req_id, **ids)
+    if status == ADD_NOTFOUND:
+        db_update(req_id, state="notfound", last_notified_state="notfound")
+        log("info", "request %s: %r is not in TMDB yet — marked notfound",
+            req_id, title)
+        tg_send(chat_id, "No encontré «%s» en TMDB todavía. Vuelve a pedirla "
+                        "cuando esté publicada." % disp)
+        return
+    if status == ADD_EXISTING_UNMONITORED:
+        db_update(req_id, last_notified_state="existing_unmonitored")
+        log("info", "request %s: %r is in the library but not monitored — "
+                    "left untouched", req_id, title)
+        tg_send(chat_id, "«%s» ya está en la biblioteca, pero no está "
+                        "vigilada (monitored=false): no se va a volver a "
+                        "descargar. Pide al propietario que la active si la "
+                        "quieres." % disp)
+        return
+    if status == ADD_EXISTING:
+        log("info", "request %s: %r was already in the library — tracking the "
+                    "existing entry", req_id, title)
+        tg_send(chat_id, "«%s» ya estaba en la biblioteca — sigo la petición."
+                % disp)
+        return
 
 
 def create_request(chat_id, user_id, media_type, query, source="telegram",
@@ -1087,9 +1252,11 @@ def create_request(chat_id, user_id, media_type, query, source="telegram",
 
     # Kick off the *arr add in the background so the user gets an ack fast.
     def _add():
-        ids = add_to_arr(req)
-        if ids:
-            db_update(req_id, **ids)
+        ids, status = add_to_arr(req)
+        try:
+            apply_add_result(req, ids, status)
+        except Exception as e:  # noqa: BLE001
+            log("warn", "apply_add_result %s failed: %r", req_id, e)
     threading.Thread(target=_add, daemon=True).start()
     return req_id
 
@@ -1418,10 +1585,11 @@ def process_request(req, torrents, norm_lines):
     state = req["state"]
     now = now_iso()
 
-    # 'removed' is a permanent terminal state (B1 / D3). db_active() already
-    # excludes it, but guard here too so a stray/direct call can never send a
-    # Telegram message or flip the row back to an active state.
-    if state == "removed":
+    # 'removed' is a permanent terminal state (B1 / D3) and 'notfound' is a
+    # permanent terminal state too (the title is not in TMDB yet). db_active()
+    # already excludes both, but guard here as well so a stray/direct call can
+    # never send a Telegram message or flip the row back to an active state.
+    if state in ("removed", "notfound"):
         return
 
     # ---- FOUND detection (qBittorrent match is the primary signal) ----------
@@ -1546,6 +1714,9 @@ def process_request(req, torrents, norm_lines):
     # ---- TIMEOUTS ---------------------------------------------------------
     # A request older than 48h is handled by the expiry path below; only nudge
     # with "Sin resultados aún" while it is still inside the 48h window.
+    # A 'notfound' row is terminal (the title is not in TMDB yet): it must
+    # never receive the 6 h nudge and must never be expired — the requester
+    # was already told that nothing will be downloaded.
     if state == "requested":
         if age_seconds(req["created_at"]) > TIMEOUT_6H_SECONDS \
                 and age_seconds(req["created_at"]) < TIMEOUT_48H_SECONDS \
@@ -1553,7 +1724,7 @@ def process_request(req, torrents, norm_lines):
             tg_send(req["chat_id"], "Sin resultados aún para *%s*"
                     % md_escape(req.get("title") or req.get("query") or "?"))
             db_update(req_id, timeout_6h_sent=1)
-    if state not in ("ready",) and \
+    if state not in ("ready", "notfound", "removed") and \
             age_seconds(req["created_at"]) > TIMEOUT_48H_SECONDS \
             and not req["timeout_48h_sent"]:
         tg_send(req["chat_id"],
@@ -1570,7 +1741,9 @@ def mark_ready(req, media_type, now, optimizing=False):
     # announced_ready was somehow cleared. This guard comes BEFORE the
     # announced_ready short-circuit because that branch would otherwise run
     # db_update(state='ready') on a removed row (B3 / D3).
-    if req.get("state") == "removed":
+    # 'notfound' is terminal for the same reason: the title was never added,
+    # so it can never become ready.
+    if req.get("state") in ("removed", "notfound"):
         return
     if req["announced_ready"]:
         # Already announced; just ensure terminal state is set.
@@ -1608,6 +1781,10 @@ def reconcile_expired_movies():
     untouched. After a successful reconcile the row becomes 'ready' and drops
     out of db_expired_movies(), so this pass is idempotent and can never
     re-announce. A Radarr hiccup here can never break the state machine loop.
+
+    A 'notfound' row (the title is not in TMDB yet) is NOT reconciled: it was
+    never added to Radarr, so it has no radarr_id and it must keep its
+    terminal state instead of being flipped to 'ready'.
     """
     try:
         rows = db_expired_movies()

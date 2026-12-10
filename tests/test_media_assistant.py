@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 import urllib.parse
@@ -191,7 +192,7 @@ class Base(unittest.TestCase):
         self._patch(ma, "_RADARR_QP_CACHE", {"id": None, "ts": 0})
         self._patch(ma, "tg_api", self._record_tg)
         self._patch(ma, "log", self._record_log)
-        self._patch(ma, "add_to_arr", lambda req: {})
+        self._patch(ma, "add_to_arr", lambda req: ({}, "failed"))
 
         base = self.server.url
         cfg = {
@@ -517,21 +518,21 @@ class RadarrTests(Base):
         self.movies([4, 6])
         self.lookup()
         self.assertIsNone(ma.radarr_quality_profile_id())
-        self.assertIsNone(ma.radarr_add("Dune", 2021, None))
+        self.assertEqual(ma.radarr_add("Dune", 2021, None), (None, "failed"))
         self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
 
     def test_empty_library_never_guesses_profile_one(self):
         self.movies([])
         self.lookup()
         self.assertIsNone(ma.radarr_quality_profile_id())
-        self.assertIsNone(ma.radarr_add("Dune", 2021, None))
+        self.assertEqual(ma.radarr_add("Dune", 2021, None), (None, "failed"))
         self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
 
     def test_add_posts_resolved_profile_and_returns_radarr_id(self):
         self.movies([4, 4])
         self.lookup()
         self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
-        self.assertEqual(ma.radarr_add("Dune", 2021, 4), 77)
+        self.assertEqual(ma.radarr_add("Dune", 2021, 4), (77, "added"))
         post = self.hits("POST", "/api/v3/movie")[0]
         body = json.loads(post["body"])
         self.assertEqual(body["qualityProfileId"], 4)
@@ -544,25 +545,29 @@ class RadarrTests(Base):
         self.movies([4])
         self.lookup()
         self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
-        ids = ma.add_to_arr({"media_type": "movie", "title": "Dune", "query": "Dune",
-                             "year": 2021, "season": None})
+        ids, status = ma.add_to_arr({"media_type": "movie", "title": "Dune",
+                                      "query": "Dune", "year": 2021, "season": None})
         self.assertEqual(ids, {"radarr_id": 77})
+        self.assertEqual(status, "added")
 
     def test_add_to_arr_ambiguous_profiles_returns_empty(self):
         self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
         self.movies([4, 6])
         self.lookup()
-        ids = ma.add_to_arr({"media_type": "movie", "title": "Dune", "query": "Dune",
-                             "year": 2021, "season": None})
+        ids, status = ma.add_to_arr({"media_type": "movie", "title": "Dune",
+                                      "query": "Dune", "year": 2021, "season": None})
         self.assertEqual(ids, {})
+        self.assertEqual(status, "failed")
         self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
 
     def test_lookup_error_is_graceful(self):
         self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
         self.movies([4])
         self.server.routes[("GET", "/api/v3/movie/lookup")] = reply(500, "boom")
-        self.assertEqual(ma.add_to_arr({"media_type": "movie", "title": "Dune",
-                                        "query": "Dune", "year": 2021, "season": None}), {})
+        ids, status = ma.add_to_arr({"media_type": "movie", "title": "Dune",
+                                      "query": "Dune", "year": 2021, "season": None})
+        self.assertEqual(ids, {})
+        self.assertEqual(status, "failed")
         self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
 
     def test_movies_endpoint_error_returns_none(self):
@@ -1063,10 +1068,16 @@ class HttpErrorTests(Base):
 
     def test_add_to_arr_lookup_failure_returns_empty(self):
         self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
-        self.assertEqual(ma.add_to_arr({"media_type": "tv", "title": "Severance",
-                                        "query": "Severance", "year": None, "season": None}), {})
-        self.assertEqual(ma.add_to_arr({"media_type": "music", "title": "Dune",
-                                        "query": "Dune", "year": None, "season": None}), {})
+        ids, status = ma.add_to_arr({"media_type": "tv", "title": "Severance",
+                                      "query": "Severance", "year": None,
+                                      "season": None})
+        self.assertEqual(ids, {})
+        self.assertEqual(status, "failed")
+        ids, status = ma.add_to_arr({"media_type": "music", "title": "Dune",
+                                      "query": "Dune", "year": None,
+                                      "season": None})
+        self.assertEqual(ids, {})
+        self.assertEqual(status, "failed")
 
 
 # --------------------------------------------------------------------------- #
@@ -1197,6 +1208,196 @@ class ExpiredReconcileTests(Base):
         self.assertEqual(r["state"], "ready")
         self.assertEqual(r["import_at"], kept,
                          "a previously recorded import time must win")
+
+
+# --------------------------------------------------------------------------- #
+class IdempotentRadarrAddTests(Base):
+    """fix 98: a re-request of a film that is ALREADY in Radarr.
+
+    Live evidence (2026-12-10): the assistant POSTed /api/v3/movie for a title
+    Radarr already held, got HTTP 400, dropped the body and left the row
+    pending until it expired 48 h later. The add is now idempotent: the
+    library is consulted first, the existing entry is reused, and the
+    ``monitored`` flag of an existing movie is NEVER changed (films that were
+    deliberately un-monitored must not be re-armed by a family re-request).
+    """
+
+    TMDB = 438631
+
+    def library(self, movies):
+        self.server.routes[("GET", "/api/v3/movie")] = reply(200, movies)
+
+    def lookup(self, tmdb=None):
+        self.server.routes[("GET", "/api/v3/movie/lookup")] = reply(200, [
+            {"title": "Dune", "year": 2021,
+             "tmdbId": self.TMDB if tmdb is None else tmdb,
+             "minimumAvailability": "released"}])
+
+    def no_result_lookup(self):
+        self.server.routes[("GET", "/api/v3/movie/lookup")] = reply(200, [])
+
+    def create_movie(self, query="Dune"):
+        """create_request() with the *arr add thread run inline."""
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+
+        class Inline:
+            def __init__(self, target=None, daemon=None, **kwargs):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        with mock.patch.object(ma, "threading",
+                               types.SimpleNamespace(Thread=Inline)):
+            return ma.create_request(111, 111, "movie", query)
+
+    def mutating_calls(self):
+        return [c["method"] + " " + c["path"] for c in self.server.calls
+                if c["method"] in ("PUT", "PATCH", "DELETE")]
+
+    # -- duplicate, monitored ------------------------------------------------
+    def test_duplicate_monitored_movie_is_not_posted_again(self):
+        self.library([{"id": 9, "tmdbId": self.TMDB, "monitored": True,
+                       "title": "Dune", "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
+        rid, status = ma.radarr_add("Dune", 2021, 4)
+        self.assertEqual(rid, 9)
+        self.assertEqual(status, "existing")
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        self.assertEqual(self.mutating_calls(), [])
+
+    def test_duplicate_request_reuses_radarr_id_and_is_not_told_not_found(self):
+        self.library([{"id": 9, "tmdbId": self.TMDB, "monitored": True,
+                       "title": "Dune", "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
+        rid = self.create_movie("Dune")
+        row = ma.db_get(rid)
+        self.assertEqual(row["radarr_id"], 9)
+        self.assertEqual(row["state"], "requested")
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        said = " ".join(self.texts()).lower()
+        self.assertNotIn("tmdb", said)
+        self.assertNotIn("no encontr", said)
+
+    # -- duplicate, unmonitored ---------------------------------------------
+    def test_duplicate_unmonitored_movie_is_neither_posted_nor_re_monitored(self):
+        self.library([{"id": 9, "tmdbId": self.TMDB, "monitored": False,
+                       "title": "Dune", "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
+        rid, status = ma.radarr_add("Dune", 2021, 4)
+        self.assertEqual(rid, 9)
+        self.assertEqual(status, "existing_unmonitored")
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        self.assertEqual(self.mutating_calls(), [],
+                         "monitored must never be changed by the assistant")
+
+    def test_duplicate_unmonitored_reply_says_it_is_in_the_library(self):
+        self.library([{"id": 9, "tmdbId": self.TMDB, "monitored": False,
+                       "title": "Dune", "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
+        rid = self.create_movie("Dune")
+        row = ma.db_get(rid)
+        self.assertEqual(row["radarr_id"], 9)
+        self.assertNotEqual(row["state"], "notfound")
+        said = " ".join(self.texts()).lower()
+        self.assertIn("biblioteca", said)
+        self.assertIn("monitored=false", said)
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        self.assertEqual(self.mutating_calls(), [])
+
+    # -- lookup miss ---------------------------------------------------------
+    def test_lookup_miss_marks_the_row_notfound_and_tells_the_requester(self):
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.no_result_lookup()
+        rid = self.create_movie("Consumidor Final")
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "notfound")
+        self.assertIsNone(row["radarr_id"])
+        self.assertIsNotNone(row["id"], "the row is kept for the operator")
+        said = " ".join(self.texts()).lower()
+        self.assertIn("tmdb", said)
+        self.assertIn("consumidor final", said)
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+
+    def test_notfound_row_is_not_active(self):
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.no_result_lookup()
+        rid = self.create_movie("Consumidor Final")
+        self.assertEqual([r["id"] for r in ma.db_active()], [])
+        self.assertEqual(ma.db_get(rid)["state"], "notfound")
+
+    def test_notfound_row_survives_the_six_hour_nudge(self):
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final", created_at=iso_ago(7 * 3600))
+        self.assertEqual([r["id"] for r in ma.db_active()], [],
+                         "a notfound row is not active")
+        self.sweep(rid)
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "notfound")
+        self.assertEqual(row["timeout_6h_sent"], 0)
+        self.assertEqual(self.tg, [])
+
+    def test_notfound_row_survives_the_forty_eight_hour_expiry(self):
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final", created_at=iso_ago(49 * 3600))
+        self.sweep(rid)
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "notfound")
+        self.assertEqual(row["timeout_48h_sent"], 0)
+        self.assertEqual(self.tg, [])
+
+    def test_notfound_row_is_never_reconciled(self):
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final", radarr_id=5)
+        self.radarr_file(5, True)
+        ma.reconcile_expired_movies()
+        self.assertEqual(ma.db_get(rid)["state"], "notfound")
+        self.assertEqual(self.tg, [])
+
+    def test_notfound_row_is_never_flipped_to_ready(self):
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final", radarr_id=5)
+        self.radarr_file(5, True)
+        self.bazarr_route([{"code3": "es-mx"}])
+        self.sweep(rid)
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "notfound")
+        self.assertEqual(row["announced_ready"], 0)
+        self.assertEqual(self.tg, [])
+
+    def test_mark_ready_ignores_a_notfound_row(self):
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        ma.mark_ready(ma.db_get(rid), "movie", ma.now_iso())
+        self.assertEqual(ma.db_get(rid)["state"], "notfound")
+        self.assertEqual(self.tg, [])
+
+    # -- validation error ----------------------------------------------------
+    def test_validation_error_body_is_logged(self):
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(
+            400, [{"errorMessage": "This movie has already been added"}])
+        rid, status = ma.radarr_add("Dune", 2021, 4)
+        self.assertIsNone(rid)
+        self.assertEqual(status, "failed")
+        warned = " ".join(m for lvl, m in self.logs if lvl == "warn")
+        self.assertIn("This movie has already been added", warned)
+
+    def test_error_tail_is_capped_and_single_line(self):
+        body = [{"errorMessage": "x" * 900 + "\nsecond line"}]
+        tail = ma.arr_error_tail(body)
+        self.assertNotIn("\n", tail)
+        self.assertLessEqual(len(tail), 303)
+        self.assertTrue(tail.endswith("..."))
+
+    def test_error_tail_of_a_plain_text_body(self):
+        self.assertEqual(ma.arr_error_tail("boom"), "boom")
+        self.assertEqual(ma.arr_error_tail(None), "")
 
 
 # --------------------------------------------------------------------------- #
