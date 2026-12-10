@@ -58,6 +58,15 @@ READY_GRACE_SECONDS = 900     # 15 min after import, ready even if not normalize
 TIMEOUT_6H_SECONDS = 6 * 3600
 TIMEOUT_48H_SECONDS = 48 * 3600
 
+# Weekly re-lookup of rows the *arr lookup could not find (state='notfound').
+# The cadence is persisted in app_meta (last_notfound_sweep), so a restart never
+# triggers an early sweep. Override with NOTFOUND_SWEEP_DAYS in the environment.
+try:
+    NOTFOUND_SWEEP_DAYS = int(os.environ.get("NOTFOUND_SWEEP_DAYS", "7"))
+except (TypeError, ValueError):
+    NOTFOUND_SWEEP_DAYS = 7
+NOTFOUND_SWEEP_MAX = 20        # rows retried per sweep (bounded work)
+
 # Secrets we must never echo. Values are collected from the environment and
 # every log line is scanned against them.
 SECRET_KEY_HINTS = ("TOKEN", "API_KEY", "KEY", "PASS", "PASSWORD", "SECRET")
@@ -245,6 +254,10 @@ CREATE TABLE IF NOT EXISTS media_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_mr_state ON media_requests(state);
 CREATE INDEX IF NOT EXISTS idx_mr_ext   ON media_requests(media_type, external_id);
+CREATE TABLE IF NOT EXISTS app_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 
@@ -405,6 +418,30 @@ def db_find_jellyseerr(media_type, external_id):
             "SELECT * FROM media_requests WHERE media_type=? AND external_id=?",
             (media_type, str(external_id))).fetchone()
         return dict(row) if row else None
+
+
+def meta_get(key, default=None):
+    """Read one app_meta value (missing key -> default). Never raises."""
+    try:
+        with db_with() as c:
+            row = c.execute("SELECT value FROM app_meta WHERE key=?",
+                            (key,)).fetchone()
+            return row[0] if row else default
+    except Exception as e:  # noqa: BLE001
+        log("warn", "app_meta read %r failed: %r", key, e)
+        return default
+
+
+def meta_set(key, value):
+    """Upsert one app_meta value. Never raises."""
+    try:
+        with db_with() as c:
+            c.execute(
+                "INSERT INTO app_meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value))
+    except Exception as e:  # noqa: BLE001
+        log("warn", "app_meta write %r failed: %r", key, e)
 
 
 # --------------------------------------------------------------------------- #
@@ -1231,6 +1268,119 @@ def apply_add_result(req, ids, status):
         return
 
 
+# --------------------------------------------------------------------------- #
+# Weekly re-lookup of 'notfound' requests (FIX 99)
+#
+# A row becomes 'notfound' when the *arr lookup returns no record (the title is
+# not in TMDB yet). It is kept for the operator but excluded from db_active().
+# Once a week the daemon retries the SAME lookup+add path an interactive request
+# uses: on a hit the row flips back to active tracking and the original chat is
+# told; on a miss nothing is sent (no weekly spam). The schedule is persisted in
+# app_meta so a restart never triggers an early sweep, and the per-row work is
+# bounded and exception-guarded so one bad row (or a Radarr outage) can never
+# abort the run or kill the state-machine loop.
+# --------------------------------------------------------------------------- #
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def utc_now_iso():
+    return _utc_now().isoformat()
+
+
+def notfound_sweep_due(force=False):
+    """True when the weekly notfound re-lookup is due.
+
+    The last run is stored as a UTC ISO timestamp in app_meta. A missing or
+    unparseable value means "never run" -> due. ``force`` ignores the schedule
+    (operator CLI ``--sweep-notfound --force``).
+    """
+    if force:
+        return True
+    dt = parse_iso(meta_get("last_notfound_sweep"))
+    if dt is None:
+        return True
+    if dt.tzinfo is None:
+        # Tolerate a naive timestamp (older writer / hand-edited row): treat it
+        # as UTC rather than crashing the comparison.
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return (_utc_now() - dt).total_seconds() >= NOTFOUND_SWEEP_DAYS * 86400
+
+
+def _sweep_one_notfound(req):
+    """Retry one 'notfound' movie row through the interactive add path."""
+    req_id = req["id"]
+    title = req.get("title") or req.get("query") or "?"
+    # add_to_arr() is the exact path create_request() uses for a movie: it
+    # resolves the quality profile, calls radarr_add() (lookup + idempotent
+    # library check) and returns (ids, status).
+    ids, status = add_to_arr(req)
+    if status == ADD_NOTFOUND:
+        # Still not in TMDB: keep the row exactly as it is and stay silent.
+        log("info", "notfound sweep: %r is still missing from TMDB (row %s)",
+            title, req_id)
+        return
+    # Same row writes + same chat copy as an interactive request.
+    apply_add_result(req, ids, status)
+    if status in (ADD_ADDED, ADD_EXISTING, ADD_EXISTING_UNMONITORED):
+        # "Move to the main table" = flip the terminal row back to active
+        # tracking. The interactive path leaves a fresh add in 'requested'.
+        if status == ADD_ADDED:
+            db_update(req_id, state="requested", last_notified_state="requested")
+            tg_send(req.get("chat_id"),
+                    "Ya apareció en TMDB: agregué «%s» a Radarr."
+                    % md_escape(title))
+        else:
+            db_update(req_id, state="requested")
+        log("info", "notfound sweep: row %s re-activated (%s, radarr_id=%s)",
+            req_id, status, (ids or {}).get("radarr_id"))
+
+
+def sweep_notfound(force=False):
+    """Retry up to NOTFOUND_SWEEP_MAX 'notfound' movie rows, then stamp the run.
+
+    Movies only: a tv/music 'notfound' row is logged and skipped so a future TV
+    or music path is not silently broken. The timestamp is written even when
+    there was nothing to retry. Never raises for a per-row failure.
+    """
+    if not force and not notfound_sweep_due():
+        log("info", "notfound sweep not due (last=%s, every %d day(s))",
+            meta_get("last_notfound_sweep"), NOTFOUND_SWEEP_DAYS)
+        return
+    try:
+        with db_with() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM media_requests WHERE state='notfound' "
+                "AND media_type='movie' ORDER BY id LIMIT ?",
+                (NOTFOUND_SWEEP_MAX,)).fetchall()]
+            movie_total = c.execute(
+                "SELECT COUNT(*) FROM media_requests WHERE state='notfound' "
+                "AND media_type='movie'").fetchone()[0]
+            other = c.execute(
+                "SELECT COUNT(*) FROM media_requests WHERE state='notfound' "
+                "AND media_type!='movie'").fetchone()[0]
+    except Exception as e:  # noqa: BLE001
+        log("warn", "notfound sweep query failed: %r", e)
+        return
+    if other:
+        log("warn", "notfound sweep: skipping %d non-movie row(s) — tv/music "
+                    "re-lookup is not implemented yet", other)
+    if movie_total > len(rows):
+        log("warn", "notfound sweep: %d movie row(s) due, bounded to %d this "
+                    "run; the rest retry next sweep", movie_total, len(rows))
+    if not rows:
+        log("info", "notfound sweep: nothing to retry")
+    for req in rows:
+        try:
+            _sweep_one_notfound(req)
+        except Exception as e:  # noqa: BLE001
+            log("warn", "notfound sweep: row %s failed: %r", req.get("id"), e)
+    # Stamp the run even when it found nothing, so the cadence is weekly and a
+    # restart never triggers an early sweep.
+    meta_set("last_notfound_sweep", utc_now_iso())
+
+
 def create_request(chat_id, user_id, media_type, query, source="telegram",
                    external_id=None):
     clean_q, year, season = parse_query(query)
@@ -1862,6 +2012,13 @@ def state_machine_loop():
                 reconcile_expired_movies()
             except Exception as e:  # noqa: BLE001
                 log("warn", "expired reconcile failed: %r", e)
+            # Weekly re-lookup of 'notfound' rows (FIX 99). sweep_notfound()
+            # itself no-ops when the persisted schedule is not due; this guard
+            # keeps a Radarr outage or any sweep bug from killing the loop.
+            try:
+                sweep_notfound()
+            except Exception as e:  # noqa: BLE001
+                log("warn", "notfound sweep failed: %r", e)
         except Exception as e:  # noqa: BLE001
             log("warn", "state machine sweep error: %r", e)
         if _STOP.wait(POLL_INTERVAL):
@@ -1880,6 +2037,23 @@ def shutdown(signum, frame):
 
 def main():
     load_config()
+    # Operator one-shot: retry 'notfound' rows by hand (FIX 99).
+    #   python3 media_assistant.py --sweep-notfound [--force]
+    # Without --force the persisted weekly schedule is respected; --force sweeps
+    # now. Exits non-zero only on a real failure (DB init / unexpected error).
+    if "--sweep-notfound" in sys.argv[1:]:
+        try:
+            open_db().close()
+        except Exception as e:  # noqa: BLE001
+            log("error", "could not initialise database: %r", e)
+            sys.exit(1)
+        try:
+            sweep_notfound(force="--force" in sys.argv[1:])
+        except Exception as e:  # noqa: BLE001
+            log("error", "notfound sweep failed: %r", e)
+            sys.exit(1)
+        log("info", "notfound sweep done")
+        return
     # Ensure the DB exists and the schema is applied before any thread starts.
     try:
         open_db().close()

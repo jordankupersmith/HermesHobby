@@ -680,4 +680,45 @@ Plan of record: `~/.opencode/plan/2026-12-04-phase8-plan.md`. Baseline `fe7fe86`
   fails until `sudo bash phase6_step1_install.sh` is re-run and the assistant
   is restarted (`sudo bash phase6_apply.sh` does the `systemctl restart
   media-assistant.service`).
+- **2026-12-10 FIX 99 — weekly re-lookup of `notfound` requests (owner decision:
+  reuse `media_requests`, no second table).** FIX 98 made a TMDB miss visible and
+  terminal; this follow-up gives it a path back. A new `app_meta(key, value)`
+  table (created in the same `SCHEMA` bootstrap as the others) persists
+  `last_notfound_sweep` as a UTC ISO timestamp, and `sweep_notfound()` retries
+  rows with `state='notfound'` when `now - last >= NOTFOUND_SWEEP_DAYS`
+  (default 7, read from the environment like the other tunables). Because the
+  schedule is on disk, restarting the bot never triggers an early sweep.
+  `sweep_notfound(force=False)` selects **movies only** (`ORDER BY id LIMIT 20`),
+  logs and skips any other `media_type` so a future TV/music path is not
+  silently broken, logs when the run is truncated, and wraps each row in its own
+  try/except so one bad row cannot abort the run. Each row goes through the
+  **same** path as an interactive request — `add_to_arr()` (lookup + idempotent
+  library check + `radarr_add`) then `apply_add_result()`, never a hand-rolled
+  writer — and the timestamp is stamped even when nothing was retried. On
+  `added` / `existing` / `existing_unmonitored` the row flips back to
+  `requested` (the state a fresh add ends in) and the original `chat_id` is
+  told: «Ya apareció en TMDB: agregué «X» a Radarr.» for a fresh add, otherwise
+  the usual `apply_add_result` copy. On `notfound` the row stays `notfound` and
+  **nothing is sent** (no weekly spam). `monitored` is never touched, and
+  `ready`/`expired`/`removed` rows are never selected. Wiring:
+  `state_machine_loop()` calls `sweep_notfound()` after the expired reconcile,
+  guarded by its own try/except so a Radarr outage cannot kill the loop, and it
+  no-ops entirely when the schedule is not due. Operator CLI:
+  `media_assistant.py --sweep-notfound [--force]` (exit non-zero only on a real
+  failure). No new systemd unit. **Tests:** `tests/test_media_assistant.py`
+  grew 10 scenarios (131 total, all green): due+hit (row active, `radarr_id`
+  set, exactly one chat message, stamp written), not-due (zero Radarr HTTP, no
+  message), still-missing (stays `notfound`, silent, stamped), already-monitored
+  (no POST, id reused, active, message), unmonitored (no POST/PUT, message says
+  `monitored=false`, flag unchanged), one bad row does not abort the sweep and
+  the stamp is still written, `--force` vs schedule via `main()`, the
+  `NOTFOUND_SWEEP_DAYS` env override (subprocess), non-movie rows skipped and
+  logged, and the 20-row bound. **Gates:** `py_compile` clean;
+  `tests/test_media_assistant.py` 131 tests `VERIFY_FAILS=0`;
+  `tests/test_phase7_e2e.py`, `tests/test_media_remove.py`,
+  `tests/test_library_status.py` ALL PASS; `phase6`/`phase7`/`phase8` guardrail
+  `VERIFY_FAILS=0`. **Install still pending (owner-run):** the canonical copy
+  `/usr/local/sbin/phase6/media_assistant.py` is stale again, so
+  `sudo bash phase6_step1_install.sh` + a service restart are required before
+  `phase7_apply` V1 can pass.
 - **Not yet done:** live apply/diag of the Dec-4 media changes (`media-rename`, `media_remove.sh`, `media-research`) on the host, which needs owner sudo. **M5 (owner-run):** live convergence on the host and the `v1.0.0` tag.

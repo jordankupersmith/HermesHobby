@@ -251,12 +251,39 @@ plus the terminal states:
 | `removed` | the owner deleted the title through `media_remove.sh` | the operator |
 | `notfound` | the *arr lookup returned **no record** for the title (it is not in TMDB yet) | the assistant (fix 98) |
 
-`notfound` is **terminal and permanent**: the row is kept (the operator can
-still see what was asked for) but it is excluded from the active set, it never
-receives the 6 h "sin resultados aún" nudge, it is never expired by the 48 h
-sweep and it is never reconciled to `ready`. The requester is told plainly
-(«No encontré «X» en TMDB todavía. Vuelve a pedirla cuando esté publicada.»).
-When TMDB publishes the title, the request has to be made again.
+`notfound` is **kept but not active**: the row stays in the database (the
+operator can still see what was asked for) and it is excluded from the active
+set, so it never receives the 6 h "sin resultados aún" nudge, it is never
+expired by the 48 h sweep and it is never reconciled to `ready`. The requester
+is told plainly («No encontré «X» en TMDB todavía. Vuelve a pedirla cuando esté
+publicada.»).
+
+**Weekly re-lookup (FIX 99).** The daemon retries every `notfound` **movie** row
+once a week through the same lookup+add path an interactive request uses. The
+cadence is persisted in the `app_meta` table (`last_notfound_sweep`, a UTC ISO
+timestamp), so restarting the bot never triggers an early sweep; the interval
+defaults to 7 days and is read from `NOTFOUND_SWEEP_DAYS` in the environment.
+Each run retries at most 20 rows (the rest wait for the next run), stays silent
+while the title is still missing, and never changes `monitored` on an existing
+Radarr entry. On a hit the row flips back to normal tracking (`requested`) and
+the original chat gets «Ya apareció en TMDB: agregué «X» a Radarr.»; if the film
+is already in the library the existing entry is reused and the requester gets
+the usual reply. A hit therefore re-enters the normal
+found → downloading → preparing → ready flow. `tv`/`music` `notfound` rows are
+skipped (and logged) until a TV/music re-lookup path exists.
+
+Run it by hand from the operator shell (no new systemd unit; the weekly cadence
+lives inside the bot):
+
+```bash
+# due only (respects the persisted schedule)
+sudo -u mediabot python3 /opt/media-assistant/media_assistant.py --sweep-notfound
+# ignore the schedule and retry now
+sudo -u mediabot python3 /opt/media-assistant/media_assistant.py --sweep-notfound --force
+```
+
+The command exits non-zero only on a real failure (database or an unexpected
+error); a run that simply finds nothing still succeeds and stamps the schedule.
 
 Two more rules the assistant follows (fix 98):
 

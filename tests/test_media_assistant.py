@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sqlite3
 import sys
 import tempfile
@@ -1613,6 +1614,243 @@ class RemoveCommandTests(Base):
         self.assertNotIn("os.popen", src)
         self.assertNotIn("Popen(", src)
         self.assertNotIn("os.exec", src)
+
+
+# --------------------------------------------------------------------------- #
+class NotfoundSweepTests(Base):
+    """FIX 99: weekly re-lookup of rows the *arr lookup could not find.
+
+    A 'notfound' row (the title is not in TMDB yet) is retried through the same
+    lookup+add path an interactive request uses. On a hit the row flips back to
+    active tracking and the original chat is told; on a miss nothing is sent.
+    The schedule is persisted in app_meta so a restart never sweeps early.
+    """
+
+    TMDB = 438631
+
+    def utc_ago(self, seconds):
+        dt = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(seconds=seconds))
+        return dt.replace(microsecond=0).isoformat()
+
+    def library(self, movies):
+        self.server.routes[("GET", "/api/v3/movie")] = reply(200, movies)
+
+    def lookup(self, tmdb=None):
+        self.server.routes[("GET", "/api/v3/movie/lookup")] = reply(200, [
+            {"title": "Consumidor Final", "year": 2027,
+             "tmdbId": self.TMDB if tmdb is None else tmdb,
+             "minimumAvailability": "released"}])
+
+    def no_result_lookup(self):
+        self.server.routes[("GET", "/api/v3/movie/lookup")] = reply(200, [])
+
+    def due(self, days=8):
+        ma.meta_set("last_notfound_sweep", self.utc_ago(days * 86400))
+
+    def stamp_age(self):
+        dt = ma.parse_iso(ma.meta_get("last_notfound_sweep"))
+        self.assertIsNotNone(dt, "last_notfound_sweep must be stored")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds()
+
+    def assert_stamp_fresh(self):
+        age = self.stamp_age()
+        self.assertGreaterEqual(age, -1)
+        self.assertLess(age, 120, "the sweep must stamp a fresh timestamp")
+
+    def mutating_calls(self):
+        return [c["method"] + " " + c["path"] for c in self.server.calls
+                if c["method"] in ("PUT", "PATCH", "DELETE")]
+
+    def test_due_hit_reactivates_row_and_announces_exactly_once(self):
+        # The library has one unrelated film so the single quality profile is
+        # determinable (an empty library makes radarr_quality_profile_id refuse
+        # to guess — the sweep must not widen what a lookup can add).
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 42})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        self.due()
+        self.tg.clear()
+        ma.sweep_notfound()
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "requested")
+        self.assertEqual(row["radarr_id"], 42)
+        self.assertEqual(len(self.tg), 1)
+        text = self.tg[0][1]["text"]
+        self.assertIn("Ya apareció en TMDB", text)
+        self.assertIn("Consumidor Final", text)
+        self.assert_stamp_fresh()
+
+    def test_not_due_makes_no_radarr_calls_and_no_message(self):
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 42})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        ma.meta_set("last_notfound_sweep", self.utc_ago(60))
+        before = ma.meta_get("last_notfound_sweep")
+        self.tg.clear()
+        ma.sweep_notfound()
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.tg, [])
+        self.assertEqual(ma.db_get(rid)["state"], "notfound")
+        self.assertEqual(ma.meta_get("last_notfound_sweep"), before,
+                         "a not-due run must not stamp the schedule")
+
+    def test_due_still_missing_stays_notfound_silent_and_stamps(self):
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.no_result_lookup()
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        self.due()
+        self.tg.clear()
+        ma.sweep_notfound()
+        self.assertEqual(ma.db_get(rid)["state"], "notfound")
+        self.assertEqual(self.tg, [], "a weekly miss must not spam the chat")
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        self.assertTrue(self.hits("GET", "/api/v3/movie/lookup"),
+                        "the lookup must be retried")
+        self.assert_stamp_fresh()
+
+    def test_due_already_in_library_monitored_reuses_id_and_messages(self):
+        self.library([{"id": 9, "tmdbId": self.TMDB, "monitored": True,
+                       "title": "Consumidor Final", "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        self.due()
+        self.tg.clear()
+        ma.sweep_notfound()
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "requested")
+        self.assertEqual(row["radarr_id"], 9)
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        self.assertEqual(len(self.tg), 1)
+        self.assertIn("biblioteca", self.tg[0][1]["text"])
+
+    def test_due_unmonitored_existing_is_left_alone_and_explained(self):
+        self.library([{"id": 9, "tmdbId": self.TMDB, "monitored": False,
+                       "title": "Consumidor Final", "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 77})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        self.due()
+        self.tg.clear()
+        ma.sweep_notfound()
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "requested")
+        self.assertEqual(row["radarr_id"], 9)
+        self.assertEqual(self.hits("POST", "/api/v3/movie"), [])
+        self.assertEqual(self.mutating_calls(), [],
+                         "monitored must never be changed by the assistant")
+        self.assertEqual(len(self.tg), 1)
+        self.assertIn("monitored=false", self.tg[0][1]["text"])
+
+    def test_one_bad_row_does_not_abort_the_sweep_and_stamp_is_written(self):
+        bad = self.make(state="notfound", media_type="movie", title="Bad Row")
+        good = self.make(state="notfound", media_type="movie", title="Good Row")
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 55})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        real = ma.add_to_arr
+
+        def flaky(req):
+            if req["id"] == bad:
+                raise RuntimeError("boom")
+            return real(req)
+
+        self._patch(ma, "add_to_arr", flaky)
+        self.due()
+        self.tg.clear()
+        ma.sweep_notfound()
+        self.assertEqual(ma.db_get(bad)["state"], "notfound")
+        self.assertEqual(ma.db_get(good)["state"], "requested")
+        self.assertEqual(ma.db_get(good)["radarr_id"], 55)
+        self.assert_stamp_fresh()
+
+    def test_cli_force_ignores_schedule_and_plain_respects_it(self):
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 66})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        rid = self.make(state="notfound", media_type="movie",
+                        title="Consumidor Final")
+        ma.meta_set("last_notfound_sweep", self.utc_ago(60))
+        self.tg.clear()
+        with mock.patch.object(ma.sys, "argv",
+                               ["media_assistant.py", "--sweep-notfound"]):
+            ma.main()
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.tg, [])
+        self.assertEqual(ma.db_get(rid)["state"], "notfound")
+
+        with mock.patch.object(ma.sys, "argv",
+                               ["media_assistant.py", "--sweep-notfound",
+                                "--force"]):
+            ma.main()
+        row = ma.db_get(rid)
+        self.assertEqual(row["state"], "requested")
+        self.assertEqual(row["radarr_id"], 66)
+        self.assertTrue(self.hits("POST", "/api/v3/movie"))
+
+    def test_notfound_sweep_days_env_override_is_honoured(self):
+        code = "import media_assistant as ma; print(ma.NOTFOUND_SWEEP_DAYS)"
+        env = dict(os.environ, NOTFOUND_SWEEP_DAYS="2")
+        out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "2")
+        env_default = dict(os.environ)
+        env_default.pop("NOTFOUND_SWEEP_DAYS", None)
+        out2 = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
+                              env=env_default, capture_output=True, text=True)
+        self.assertEqual(out2.returncode, 0, out2.stderr)
+        self.assertEqual(out2.stdout.strip(), "7")
+
+    def test_non_movie_notfound_rows_are_skipped_and_logged(self):
+        tv = self.make(state="notfound", media_type="tv", title="Severance")
+        movie = self.make(state="notfound", media_type="movie",
+                          title="Consumidor Final")
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 88})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        self.due()
+        ma.sweep_notfound()
+        self.assertEqual(ma.db_get(tv)["state"], "notfound")
+        self.assertEqual(ma.db_get(movie)["state"], "requested")
+        self.assertEqual(self.hits("GET", "/api/v3/series/lookup"), [],
+                         "a tv row must never reach the Sonarr lookup")
+        warned = " ".join(m for lvl, m in self.logs if lvl == "warn")
+        self.assertIn("non-movie", warned)
+
+    def test_sweep_is_bounded_and_logs_truncation(self):
+        for i in range(ma.NOTFOUND_SWEEP_MAX + 5):
+            self.make(state="notfound", media_type="movie",
+                      title="Consumidor Final %d" % i)
+        self.library([{"id": 1, "qualityProfileId": 4}])
+        self.lookup()
+        self.server.routes[("POST", "/api/v3/movie")] = reply(201, {"id": 99})
+        self._patch(ma, "add_to_arr", REAL_ADD_TO_ARR)
+        self.due()
+        ma.sweep_notfound()
+        active = [r for r in ma.db_all_for_chat(111)
+                  if r["state"] == "requested"]
+        self.assertEqual(len(active), ma.NOTFOUND_SWEEP_MAX)
+        warned = " ".join(m for lvl, m in self.logs if lvl == "warn")
+        self.assertIn("bounded", warned)
 
 
 # --------------------------------------------------------------------------- #
