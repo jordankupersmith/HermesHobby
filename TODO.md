@@ -692,13 +692,13 @@ qBt API key) to that same harvest when Phase 6 starts. Never echo values.
 
 ## Open — assistant / notifications
 
-- [ ] **Delay the Telegram ready notice until subtitle processing finishes** — added 2026-12-09, owner-requested. **PLANNED (not implemented).**
-      - **Current:** `media_assistant.py` `mark_ready()` sends "Lista para ver … subtítulos es-LA: <sí|pendiente>" once the title is imported and either the normalizer reports done (`is_normalized`) or `READY_GRACE_SECONDS` (900 s) expires. `bazarr_subtitle_status()` is only a read at send time, so the notice can arrive while Bazarr is still searching/upgrading subs (owner saw this).
-      - **Want:** withhold the ready notice until Bazarr has finished processing that title, then send once with the final status.
-      - **Do not gate on `es-LA: sí`:** Bazarr may never find an accepted es-LA track (*La bola negra* has only Castilian HI; `code3` not in ES-MX/ES-419/ES-US/ES-LA), so a strict "sí" gate would suppress the notice forever. Gate on Bazarr *finished* (history/queue or upgraded/processed signal for the title), with a bounded `SUBTITLE_GRACE_SECONDS` fallback so a stuck Bazarr still yields exactly one notice.
-      - Keep the normalizer wait; the combined gate stays exactly-once via `announced_ready` and must not re-announce after restart.
-      - **Files:** `media_assistant.py` (`mark_ready`, `bazarr_subtitle_status`, state-machine loop, new `SUBTITLE_GRACE_SECONDS`); `tests/test_media_assistant.py` (pending sub → no notice; Bazarr finished → one notice with final status; never-found + timeout → exactly one notice; restart idempotence); add the key to `media-assistant.env.example` if introduced.
-      - **Acceptance:** unit tests cover the cases above; live notice is delayed until subtitle processing ends and is still sent exactly once.
+- [x] **Delay the Telegram ready notice until subtitle processing finishes** — added 2026-12-09, owner-requested. **Implemented as FIX 101 (2026-12-11).**
+      - **Behaviour:** `bazarr_subtitles_finished(req)` is a `missing_subtitles`-based helper. It is True when Bazarr's `missing_subtitles` is empty or absent, or when Bazarr has no record or the call fails. It is False only for a non-empty `missing_subtitles` list. It deliberately does not gate on the es-LA present list (*La bola negra*: Bazarr can list es-LA as present for a file it did not write).
+      - **Grace:** `SUBTITLE_GRACE_SECONDS` = 3600 s by default, env-overridable, measured from `import_at`. Once the grace has elapsed the notice is sent even if subtitles are still pending.
+      - **Deferral:** while subtitles are pending and the grace is not spent, `mark_ready()` writes `subtitle_status` and `state="preparing"` and returns without announcing or setting `announced_ready`. The row stays in `db_active()` and is re-checked each sweep, so it is announced exactly once when Bazarr finishes or the grace expires.
+      - `reconcile_expired_movies()` no longer forces `state="ready"` before `mark_ready`.
+      - **Tests:** 8 new cases in `tests/test_media_assistant.py` (139 total, all pass): deferral, exactly-once after subs clear, grace expiry, no-record-no-delay, Bazarr-500-no-delay, TV deferral, reconcile defer then announce once, and the helper semantics.
+      - **Owner-run deploy:** `media_assistant.py` changed, so re-run `sudo bash phase6_step1_install.sh`, restart `media-assistant.service`, and re-run `sudo bash /usr/local/sbin/phase7/phase7_apply.sh` (V1 checks the canonical copy).
 - [ ] **Unreleased / future-dated title (e.g. *Consumidor Final*, theatrical 2027) — make the request addable once TMDB lists it. Do NOT change the automation now.** — added 2026-12-10, corrected 2026-12-10 (live evidence). **Decision recorded; no code change.**
       - **Status (verified 2026-12-10):** the request was accepted and stored (`media_requests` id=10, movie, `consumidor final`, year 2027, `state=requested`, `radarr_id=NULL`). The Radarr add never happened: journal `WARN Radarr lookup for 'consumidor final' -> 200 (no result)`, i.e. TMDB has no record of the title yet. Nothing is monitored. The stored row is not retried by `media-research`, which only searches movies already in Radarr. When TMDB lists the title, the request must be re-made.
       - **What would then apply:** once the title is in Radarr with `monitored=true`, the daily `media-research.timer` `MoviesSearch` (`phase5_apply.sh:2038-2051`) and Radarr's own RSS/Refresh tasks grab it. No expiry; nothing auto-unmonitors.
@@ -741,11 +741,13 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       An absent member is a warning, not a failure. Offline suite
       `tests/test_phase8_backup.py` grew a mutation-proof test for it
       (13/13 PASS); phase 4/7/8 guardrails `VERIFY_FAILS=0`.
-      - **Still owner-run:** a fresh `--apply` is needed to prove the new
-        members land in a real archive (the live VM must have the
-        rename/research units deployed), and
-        `sudo bash phase8_step1_install.sh` must be re-run so the canonical
-        `/usr/local/sbin/phase8/phase8_backup.sh` matches the repo copy.
+      - **Proven live:** the encrypted archive
+        `2026-12-10T2017-systembuild.tar.gz.gpg` (96 MB, sha256
+        `748d2ce4…14db`, 1344 members) contains `collected vm-state: 4 files`.
+        `--verify`, `--restore-check` and the offsite Mac copy all passed. The
+        canonical `/usr/local/sbin/phase8/phase8_backup.sh` is byte-identical
+        to the repo copy (sha256 `671272f5…b872d`), so `phase8_step1_install.sh`
+        is already in sync.
 - [x] **fix 97 — the VM probe was handed an empty base-URL list (2026-12-10).**
       `library_status.sh` and `jellyfin_admin.sh` built the Jellyfin base list
       as a bash **prefix assignment** on the `ssh` line; bash expands the
@@ -768,8 +770,8 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       `/tmp/opencode/pre-rewrite/` and is not yet under `/var/backups/systembuild/`.
 - [ ] **Confirm the backup passphrase is in the password manager.** The archive is
       unrecoverable without it. Not yet confirmed.
-- [ ] **Telegram "movie ready" notice waits for subtitle processing** — see
-      *Open — assistant / notifications* (PLANNED, not implemented).
+- [x] **Telegram "movie ready" notice waits for subtitle processing** — implemented
+      as FIX 101 (2026-12-11); see *Open — assistant / notifications*.
 
 - [x] **P8-A7 — repo-level hardening: M5 + L1/L2/L3 (offline).**
       - **M5** — `phase1_apply.sh` step 1 (`cp ~/.opencode/plan/PROJECT_MEMORY.md`)
@@ -822,26 +824,28 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       - Gates: `bash -n` on all touched scripts; both guardrails
         `VERIFY_FAILS=0`. No apply/diag/install run (offline parts only).
 
-- [ ] **P8-A6 follow-up — same argv-leak class still open outside this task's
-      scope** (none are gate scripts; all pass secrets as curl arguments):
-      `library_status.sh` (`-H "X-Api-Key: $RDK"` x6, `--data-urlencode
-      "password=$1"`), `phase3_diag.sh` (`Bearer $svc_val`),
-      `phase4_diag.sh` (`Bearer $ASKEY/$LMKEY` x3), `bazarr_status.sh`
-      (`X-Api-Key: $RDK`), `phase3_guardrail_test.sh` (`Bearer
-      $LITELLM_MASTER_KEY` x2 — needs a live key, so its fix is Phase-3
-      scoped). Fix with the same `curl -K -` stdin-config pattern when those
-      phases are next touched; note that a repo-wide static ban would fail
-      today, which is why G17/G43 scope only the files fixed here.
+- [x] **P8-A6 follow-up — same argv-leak class closed (FIX 100, 2026-12-11).**
+      - Five files that passed secrets as curl arguments now use a local
+        `scurl()` helper (`printf 'header = "%s"\n' | curl -K - "$@"`), the same
+        pattern as `phase7_diag.sh`: `library_status.sh` (the `X-Api-Key`
+        headers and the qBittorrent login password, now a `data-urlencode`
+        line on the `-K -` stdin config), `bazarr_status.sh`, `phase3_diag.sh`,
+        `phase3_guardrail_test.sh` and `phase4_diag.sh` (`Bearer` headers).
+      - `phase7_guardrail_test.sh` **G17** now scans all six files and also
+        bans `--data-urlencode` / bare-curl `$1` password forms, and requires
+        `data-urlencode = "password=%s"` in `library_status.sh`.
+      - Mutation-tested 6/6 (each mutation caught; each file restored
+        hash-identical). `bash -n` clean on all five. No live run.
 
-- [ ] **FIX 94 follow-up — one-time deletion of the pre-fix
-      `/tmp/opencode/p4_*.json` files, then D6 stays green.**
-      - **Owner action (once):** the five probe payloads written by the
-        pre-fix `phase4_diag.sh` (`p4_health.json`, `p4_models.json`,
+- [x] **FIX 94 follow-up — one-time deletion of the pre-fix
+      `/tmp/opencode/p4_*.json` files, then D6 stays green (closed 2026-12-11).**
+      - **Done:** the five probe payloads written by the pre-fix
+        `phase4_diag.sh` (`p4_health.json`, `p4_models.json`,
         `p4_chat.json`, `p4_sessions.json`, `p4_litellm_models.json`) were
         left world-readable in the shared `/tmp/opencode` (0775) after every
-        run. **The owner has already deleted the current five.** If any
-        other host or an older run still has them, delete them once —
-        `rm -f /tmp/opencode/p4_*.json` — and never publish them.
+        run. The owner deleted the current five, and `/tmp/opencode/p4_*.json`
+        was confirmed absent on the host (no other host run is outstanding).
+        D6 stays green; nothing is left to do.
       - **Why it mattered:** `phase8_diag.sh` check D6 flags `p*.json` /
         `*secret*` file **names** in `/tmp/opencode`, and `phase7_apply.sh`
         V5 re-runs the working-tree `phase4_diag.sh` — so every full audit

@@ -20,7 +20,8 @@
 #     replays notifications. No percentage spam.
 #   * "ready" means playable on the TV — i.e. after normalization, not merely
 #     after import. Otherwise the first play hits a 10-minute remux.
-#   * Subtitle status (Bazarr es-LA) is part of "ready".
+#   * The ready notice waits for Bazarr's pending subtitles to clear, capped by
+#     SUBTITLE_GRACE_SECONDS after import; es-LA presence alone is not the gate.
 #
 # Stdlib only. No pip dependencies. No secret is ever printed (redacted in logs).
 
@@ -55,6 +56,11 @@ JELLYSEERR_POLL_INTERVAL = 60 # seconds between Jellyseerr discovery sweeps
 TELEGRAM_TIMEOUT = 30         # long-poll timeout
 STALL_SECONDS = 600           # 10 min without progress -> stalled
 READY_GRACE_SECONDS = 900     # 15 min after import, ready even if not normalized
+# 60 min after import, ready even if Bazarr is still chasing a subtitle.
+try:
+    SUBTITLE_GRACE_SECONDS = int(os.environ.get("SUBTITLE_GRACE_SECONDS", "3600"))
+except (TypeError, ValueError):
+    SUBTITLE_GRACE_SECONDS = 3600
 TIMEOUT_6H_SECONDS = 6 * 3600
 TIMEOUT_48H_SECONDS = 48 * 3600
 
@@ -882,29 +888,72 @@ def lidarr_imported(lidarr_id):
 # Bazarr — es-LA subtitle presence
 # --------------------------------------------------------------------------- #
 
+def _bazarr_first_record(req):
+    """Fetch the first matching Bazarr record for *req*.
+
+    Returns ``(ok, record)`` where *ok* is False when the request is not
+    checkable (no arr id, non-movie/tv) or the HTTP call failed / returned no
+    matching record.  *record* is the first dict from the ``data`` list on
+    success.
+
+    A shared helper keeps ``bazarr_subtitle_status`` and
+    ``bazarr_subtitles_finished`` byte-identical on the endpoint selection.
+    """
+    if req.get("media_type") == "movie" and req.get("radarr_id"):
+        path = "/api/movies?radarrid[]=%d" % req["radarr_id"]
+    elif req.get("media_type") == "tv" and req.get("sonarr_id"):
+        path = "/api/series?seriesid[]=%d" % req["sonarr_id"]
+    else:
+        return False, None
+    st, data = arr_get(CFG["BAZARR_URL"], CFG["BAZARR_API_KEY"], path)
+    if st != 200 or not isinstance(data, (dict, list)):
+        return False, None
+    rows = data.get("data", data) if isinstance(data, dict) else data
+    if not isinstance(rows, list) or not rows:
+        return False, None
+    return True, rows[0]
+
+
 def bazarr_subtitle_status(req):
     """Return 'sí' / 'pendiente' / 'n/a' for es-LA presence."""
-    if req["media_type"] == "movie" and req.get("radarr_id"):
-        st, data = arr_get(CFG["BAZARR_URL"], CFG["BAZARR_API_KEY"],
-                           "/api/movies?radarrid[]=%d" % req["radarr_id"])
-        rows_key = "subtitles"
-    elif req["media_type"] == "tv" and req.get("sonarr_id"):
-        st, data = arr_get(CFG["BAZARR_URL"], CFG["BAZARR_API_KEY"],
-                           "/api/series?seriesid[]=%d" % req["sonarr_id"])
-        rows_key = "subtitles"
-    else:
+    if req.get("media_type") not in ("movie", "tv"):
         return "n/a"
-    if st != 200 or not isinstance(data, (dict, list)):
+    if req.get("media_type") == "movie" and not req.get("radarr_id"):
+        return "n/a"
+    if req.get("media_type") == "tv" and not req.get("sonarr_id"):
+        return "n/a"
+    ok, rec = _bazarr_first_record(req)
+    if not ok:
         return "pendiente"
-    movies = data.get("data", data) if isinstance(data, dict) else data
-    if not isinstance(movies, list) or not movies:
-        return "pendiente"
-    subz = movies[0].get(rows_key) or []
+    subz = rec.get("subtitles") or []
     for s in subz:
         code3 = (s.get("code3") or "").upper()
         if code3 in ("ES-MX", "ES-419", "ES-US", "ES-LA"):
             return "sí"
     return "pendiente"
+
+
+def bazarr_subtitles_finished(req):
+    """Whether Bazarr has finished all subtitle work for *req*.
+
+    Returns True when there is nothing to wait for (non-movie/tv, no arr id,
+    HTTP failure, or no matching record) — waiting without evidence would be
+    pure delay.  Returns True iff the record's ``missing_subtitles`` list is
+    empty or absent; False when it is a non-empty list.
+
+    Deliberately NOT based on the es-LA presence list: Bazarr can list es-LA
+    as present for a file it did not write here (the "La bola negra" case),
+    so 'es-LA: sí' does not mean the subtitle work is done.
+    """
+    ok, rec = _bazarr_first_record(req)
+    if not ok:
+        return True
+    missing = rec.get("missing_subtitles")
+    if missing is None:
+        return True
+    if isinstance(missing, list) and len(missing) == 0:
+        return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -1900,11 +1949,21 @@ def mark_ready(req, media_type, now, optimizing=False):
         db_update(req["id"], state="ready")
         return
     sub = "n/a"
+    finished = True
     try:
         sub = bazarr_subtitle_status(req)
+        finished = bazarr_subtitles_finished(req)
     except Exception as e:  # noqa: BLE001
         log("warn", "bazarr subtitle check failed for req %s: %r", req["id"], e)
-    db_update(req["id"], subtitle_status=sub)
+        finished = True
+    # Defer the ready notice while Bazarr is still fetching subtitles, but
+    # never longer than SUBTITLE_GRACE_SECONDS after import.  Without a
+    # measurable import_at there is no grace window to honour, so announce.
+    if not finished:
+        import_at = req.get("import_at")
+        if import_at and age_seconds(import_at) < SUBTITLE_GRACE_SECONDS:
+            db_update(req["id"], subtitle_status=sub, state="preparing")
+            return
     title_disp = md_escape(req.get("title") or req.get("query") or "?")
     suffix = " (aún optimizando)" if optimizing else ""
     if media_type in ("movie", "tv"):
@@ -1913,7 +1972,7 @@ def mark_ready(req, media_type, now, optimizing=False):
                 % (title_disp, sub, suffix))
     else:
         tg_send(req["chat_id"], "Lista para escuchar: *%s*%s" % (title_disp, suffix))
-    db_update(req["id"], state="ready", announced_ready=1,
+    db_update(req["id"], subtitle_status=sub, state="ready", announced_ready=1,
               last_notified_state="ready")
 
 
@@ -1977,13 +2036,12 @@ def reconcile_expired_movies():
                   title=m.get("title") or req.get("title") or req.get("query"),
                   year=m.get("year") if m.get("year") is not None else req.get("year"),
                   media_path=media_path,
-                  import_at=import_at,
-                  state="ready")
+                  import_at=import_at)
         log("info", "reconciled expired request %s (%s) — Radarr hasFile",
             rid, req.get("title") or req.get("query"))
         # Re-read so announced_ready reflects the database, not the stale dict,
-        # then let mark_ready announce (or, if already announced, just keep the
-        # terminal state) — it will never send twice.
+        # then let mark_ready decide: announce and set 'ready', or defer and
+        # set 'preparing' — it will never send twice.
         fresh = db_get(rid)
         if fresh:
             mark_ready(fresh, "movie", now_iso())

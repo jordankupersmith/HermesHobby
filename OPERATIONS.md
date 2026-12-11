@@ -246,7 +246,7 @@ plus the terminal states:
 
 | terminal state | meaning | who wrote it |
 |---|---|---|
-| `ready` | the film/series is playable on the TV (normalized, subtitles checked) | the assistant |
+| `ready` | the film/series is playable on the TV (normalized; set only once the subtitle gate has cleared or `SUBTITLE_GRACE_SECONDS` has elapsed, see FIX 101 below) | the assistant |
 | `expired` | 48 h passed without the title being ready; the chat stops tracking it | the assistant |
 | `removed` | the owner deleted the title through `media_remove.sh` | the operator |
 | `notfound` | the *arr lookup returned **no record** for the title (it is not in TMDB yet) | the assistant (fix 98) |
@@ -284,6 +284,15 @@ sudo -u mediabot python3 /opt/media-assistant/media_assistant.py --sweep-notfoun
 
 The command exits non-zero only on a real failure (database or an unexpected
 error); a run that simply finds nothing still succeeds and stamps the schedule.
+
+**Subtitle gate (FIX 101).** The ready notice is withheld while Bazarr lists a
+subtitle in `missing_subtitles` for the title. The row stays `preparing` in the
+meantime. The wait is capped by `SUBTITLE_GRACE_SECONDS` (default 3600, read
+from the environment) measured from the import time, so a stuck Bazarr still
+yields a notice. A missing Bazarr record or a Bazarr error does not delay the
+notice. The es-LA present list is **not** the gate: *La bola negra* shows
+Bazarr can list es-LA as present for a file it did not write. The notice is
+still sent exactly once, via `announced_ready`.
 
 Two more rules the assistant follows (fix 98):
 

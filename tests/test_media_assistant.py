@@ -258,8 +258,11 @@ class Base(unittest.TestCase):
         self.server.routes[("GET", "/api/v3/movie/%d" % radarr_id)] = reply(200, movie)
         self.server.routes[("GET", "/api/v3/queue")] = reply(200, {"records": []})
 
-    def bazarr_route(self, subs, path="/api/movies"):
-        self.server.routes[("GET", path)] = reply(200, {"data": [{"subtitles": subs}]})
+    def bazarr_route(self, subs, path="/api/movies", missing=None):
+        rec = {"subtitles": subs}
+        if missing is not None:
+            rec["missing_subtitles"] = missing
+        self.server.routes[("GET", path)] = reply(200, {"data": [rec]})
 
     def route_hermes(self, by_model):
         def route(rec):
@@ -676,6 +679,23 @@ class BazarrTests(Base):
         self.server.routes[("GET", "/api/movies")] = reply(500, "boom")
         self.assertEqual(ma.bazarr_subtitle_status({"media_type": "movie", "radarr_id": 3}),
                          "pendiente")
+
+    def test_bazarr_subtitles_finished_semantics(self):
+        req = {"media_type": "movie", "radarr_id": 3}
+        self.bazarr_route([{"code3": "es-mx"}], missing=[])
+        self.assertTrue(ma.bazarr_subtitles_finished(req),
+                        "an empty missing_subtitles list is finished")
+        self.bazarr_route([{"code3": "es-mx"}], missing=[{"code3": "spa"}])
+        self.assertFalse(ma.bazarr_subtitles_finished(req),
+                         "a non-empty missing_subtitles list is pending")
+        self.server.routes[("GET", "/api/movies")] = reply(200, {"data": []})
+        self.assertTrue(ma.bazarr_subtitles_finished(req),
+                        "no Bazarr record must not delay")
+        self.server.routes[("GET", "/api/movies")] = reply(500, "boom")
+        self.assertTrue(ma.bazarr_subtitles_finished(req),
+                        "a Bazarr HTTP failure must not delay")
+        self.assertTrue(ma.bazarr_subtitles_finished({"media_type": "music", "lidarr_id": 8}),
+                        "music is never gated on subtitles")
 
 
 # --------------------------------------------------------------------------- #
@@ -1209,6 +1229,121 @@ class ExpiredReconcileTests(Base):
         self.assertEqual(r["state"], "ready")
         self.assertEqual(r["import_at"], kept,
                          "a previously recorded import time must win")
+
+
+# --------------------------------------------------------------------------- #
+class SubtitleGateTests(Base):
+    """The "Lista para ver" notice waits while Bazarr still reports missing subtitles.
+
+    The wait is bounded by SUBTITLE_GRACE_SECONDS after import. No Bazarr record,
+    or a failed Bazarr call, never delays the notice.
+    """
+
+    def pending_movie(self, import_ago):
+        return self.make(state="downloading", media_type="movie", title="Dune",
+                         radarr_id=3, announced_found=1, announced_downloading=1,
+                         import_at=iso_ago(import_ago))
+
+    def radarr_dated_file(self, radarr_id, date_created):
+        movie = {"id": radarr_id, "hasFile": True, "title": "Dune", "year": 2021,
+                 "path": "/data/media/movies/Dune (2021)",
+                 "movieFile": {"relativePath": "Dune.mkv", "path": MOVIE_PATH,
+                               "dateCreated": date_created}}
+        self.server.routes[("GET", "/api/v3/movie/%d" % radarr_id)] = reply(200, movie)
+        self.server.routes[("GET", "/api/v3/queue")] = reply(200, {"records": []})
+
+    def ready_texts(self):
+        return [t for t in self.texts() if "Lista para ver" in t]
+
+    def test_pending_subtitles_delay_ready_notice(self):
+        rid = self.pending_movie(60)
+        self.radarr_file()
+        self.bazarr_route([{"code3": "es-mx"}], missing=[{"code3": "spa", "name": "Spanish"}])
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "preparing")
+        self.assertEqual(r["announced_ready"], 0)
+        self.assertEqual(r["subtitle_status"], "sí")
+        self.assertFalse(any("Lista para ver" in t for t in self.texts()),
+                         "no ready notice while subtitles are still missing")
+
+    def test_ready_announced_once_when_missing_subtitles_clears(self):
+        rid = self.pending_movie(60)
+        self.radarr_file()
+        self.bazarr_route([{"code3": "es-mx"}], missing=[{"code3": "spa", "name": "Spanish"}])
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        self.assertEqual(ma.db_get(rid)["state"], "preparing")
+        self.bazarr_route([{"code3": "es-mx"}], missing=[])
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(r["announced_ready"], 1)
+        ready = self.ready_texts()
+        self.assertEqual(len(ready), 1, "exactly one ready notice")
+        self.assertTrue(ready[0].endswith("subtítulos es-LA: sí"), ready[0])
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        self.assertEqual(len(self.ready_texts()), 1, "must not re-announce")
+
+    def test_grace_expiry_announces_despite_missing_subtitles(self):
+        rid = self.pending_movie(ma.SUBTITLE_GRACE_SECONDS + 60)
+        self.radarr_file()
+        self.bazarr_route([{"code3": "es-mx"}], missing=[{"code3": "spa", "name": "Spanish"}])
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(r["announced_ready"], 1)
+        self.assertEqual(len(self.ready_texts()), 1)
+
+    def test_no_bazarr_record_does_not_delay(self):
+        rid = self.pending_movie(60)
+        self.radarr_file()
+        self.server.routes[("GET", "/api/movies")] = reply(200, {"data": []})
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        self.assertEqual(ma.db_get(rid)["state"], "ready")
+        self.assertEqual(len(self.ready_texts()), 1)
+
+    def test_bazarr_error_does_not_delay(self):
+        rid = self.pending_movie(60)
+        self.radarr_file()
+        self.server.routes[("GET", "/api/movies")] = reply(500, {})
+        self.sweep(rid, [], ["done: " + MOVIE_PATH])
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "ready")
+        self.assertEqual(len(self.ready_texts()), 1)
+        self.assertEqual(r["subtitle_status"], "pendiente")
+
+    def test_tv_pending_subtitles_delay_ready(self):
+        rid = self.make(state="downloading", media_type="tv", title="Severance",
+                        sonarr_id=5, announced_found=1, announced_downloading=1,
+                        import_at=iso_ago(60))
+        self.server.routes[("GET", "/api/v3/episode")] = reply(200, [{"episodeFile": {"id": 9}}])
+        self.bazarr_route([{"code3": "es-mx"}], path="/api/series",
+                          missing=[{"code3": "spa"}])
+        self.sweep(rid)
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "preparing")
+        self.assertEqual(r["announced_ready"], 0)
+        self.assertEqual(self.ready_texts(), [], "no ready notice while subtitles are missing")
+        self.bazarr_route([{"code3": "es-mx"}], path="/api/series", missing=[])
+        self.sweep(rid)
+        self.assertEqual(ma.db_get(rid)["state"], "ready")
+        self.assertEqual(len(self.ready_texts()), 1, "exactly one ready notice")
+
+    def test_reconcile_defers_then_next_sweep_announces_once(self):
+        rid = self.make(state="expired", media_type="movie", title="Dune",
+                        radarr_id=11, announced_ready=0)
+        # 1000 s, not 60 s: the 15-min normalizer grace must be met on the next sweep.
+        self.radarr_dated_file(11, iso_ago(1000))
+        self.bazarr_route([{"code3": "es-mx"}], missing=[{"code3": "spa"}])
+        ma.reconcile_expired_movies()
+        r = ma.db_get(rid)
+        self.assertEqual(r["state"], "preparing", "reconcile must defer, not force ready")
+        self.assertEqual(r["announced_ready"], 0)
+        self.assertEqual(self.ready_texts(), [])
+        self.bazarr_route([{"code3": "es-mx"}], missing=[])
+        self.sweep(rid, [], [])
+        self.assertEqual(ma.db_get(rid)["state"], "ready")
+        self.assertEqual(len(self.ready_texts()), 1, "exactly one ready notice")
 
 
 # --------------------------------------------------------------------------- #
