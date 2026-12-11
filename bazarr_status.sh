@@ -66,7 +66,16 @@ if [ -z "${KEY:-}" ]; then
     exit 1
 fi
 
-api() { curl -s -m 10 -H "X-API-KEY: $KEY" "$BASE$1"; }
+# audit M3 — a secret must not ride curl's argv: /proc/*/cmdline is
+# world-readable, so a `-H` header carrying the API key exposed it to every
+# local user via `ps`. The secret header is fed to curl as a `-K -` config on
+# a pipe, so the exec'd argv holds only the flags and the URL.
+scurl() {  # scurl <secret-header> [curl args...] — header never in argv
+    local hdr="$1"; shift
+    printf 'header = "%s"\n' "$hdr" | curl -K - "$@"
+}
+
+api() { scurl "X-API-KEY: $KEY" -s -m 10 "$BASE$1"; }
 
 # The ground truth for "does the family get subtitles": the sidecar files on
 # disk. Bazarr's own view can say "have" for a file it did not write here (a
@@ -226,7 +235,7 @@ if not shown:
 echo "== Radarr's side (the film half) =="
 RDK="$(grep -m1 '^RADARR_API_KEY=' /opt/media-assistant/.env 2>/dev/null | cut -d= -f2-)"
 if [ -n "${RDK:-}" ]; then
-    curl -s -m 10 -H "X-Api-Key: $RDK" "http://${VM_IP}:7878/api/v3/movie" 2>/dev/null \
+    scurl "X-Api-Key: $RDK" -s -m 10 "http://${VM_IP}:7878/api/v3/movie" 2>/dev/null \
       | TERM="$TERM" python3 -c '
 import json, os, re, sys
 
@@ -465,10 +474,10 @@ for m in d:
     else
         echo "  profile $PID -> radarrId $(printf '%s' "$RIDS" | paste -sd' ' -)"
         for RID in $RIDS; do
-            C1="$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
-                 -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$RID&profileid=$PID")"
-            C2="$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X PATCH \
-                 -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$RID&action=search-missing")"
+            C1="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
+                 "$BASE/api/movies?radarrid=$RID&profileid=$PID")"
+            C2="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 60 -X PATCH \
+                 "$BASE/api/movies?radarrid=$RID&action=search-missing")"
             echo "    radarrId=$RID  POST profile -> $C1   PATCH search -> $C2"
         done
     fi
@@ -509,12 +518,12 @@ print(d[0]["profileId"] if d else "")' 2>/dev/null)"
         echo "no language profile exists — create one first" >&2
     else
         echo "== assigning profile $PID to radarrId $RID =="
-        C1="$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
-             -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$RID&profileid=$PID")"
+        C1="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
+             "$BASE/api/movies?radarrid=$RID&profileid=$PID")"
         echo "  POST profile -> HTTP $C1 (204 = accepted)"
         sleep 2
-        C2="$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X PATCH \
-             -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$RID&action=search-missing")"
+        C2="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 60 -X PATCH \
+             "$BASE/api/movies?radarrid=$RID&action=search-missing")"
         echo "  PATCH search -> HTTP $C2 (204 = search ran)"
     fi
 fi
@@ -550,11 +559,11 @@ for m in d:
     # `action=sync` -> update_one_movie() -> movieParser() -> store_subtitles_movie()
     # -> list_missing_subtitles_movies(), i.e. audio_language AND the missing
     # list are both rebuilt from what the server knows right now.
-    C0="$(curl -s -o /dev/null -w '%{http_code}' -m 300 -X PATCH \
-        -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$SID&action=sync")"
+    C0="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 300 -X PATCH \
+        "$BASE/api/movies?radarrid=$SID&action=sync")"
     echo "  PATCH sync       -> HTTP $C0 (204 = re-read the movie from Radarr)"
-    C1="$(curl -s -o /dev/null -w '%{http_code}' -m 120 -X PATCH \
-        -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$SID&action=scan-disk")"
+    C1="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 120 -X PATCH \
+        "$BASE/api/movies?radarrid=$SID&action=scan-disk")"
     echo "  PATCH scan-disk  -> HTTP $C1 (204 = re-read the folder)"
     # fix 84 — scan-disk rewrites the subtitle ROWS but not missing_subtitles,
     # so a deleted/renamed sidecar leaves the movie claiming `missing: none`
@@ -562,8 +571,8 @@ for m in d:
     # profile back runs list_missing_subtitles_movies(radarrid) (api/movies
     # post handler), which recomputes the missing list from the new rows.
     if [ -n "${PID:-}" ]; then
-        C2="$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X POST \
-            -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$SID&profileid=$PID")"
+        C2="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 60 -X POST \
+            "$BASE/api/movies?radarrid=$SID&profileid=$PID")"
         echo "  POST profile $PID  -> HTTP $C2 (204 = missing_subtitles recomputed)"
     else
         echo "  profileId is NONE — skipping the recompute (run --assign first)"
@@ -595,8 +604,8 @@ if [ "${1:-}" = "--search" ]; then
     SID="$(resolve_rid "${2:-}")"
     [ -n "$SID" ] || SID="$(first_radarrid)"
     echo "== forcing search-missing for radarrId ${SID:-?} =="
-    CODE="$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X PATCH \
-        -H "X-API-KEY: $KEY" "$BASE/api/movies?radarrid=$SID&action=search-missing")"
+    CODE="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 60 -X PATCH \
+        "$BASE/api/movies?radarrid=$SID&action=search-missing")"
     echo "  HTTP $CODE (204 = search ran; check the log + the folder for a .srt)"
 fi
 
@@ -608,8 +617,8 @@ fi
 # whether it has any candidates at all (score < 117, inside days_to_upgrade_subs).
 if [ "${1:-}" = "--upgrade" ]; then
     echo "== running the upgrade-subtitles task (HI-preserving) =="
-    CODE="$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
-        -H "X-API-KEY: $KEY" "$BASE/api/system/tasks?taskid=upgrade_subtitles")"
+    CODE="$(scurl "X-API-KEY: $KEY" -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
+        "$BASE/api/system/tasks?taskid=upgrade_subtitles")"
     echo "  POST tasks?taskid=upgrade_subtitles -> HTTP $CODE (204 = queued)"
     echo "  it runs in the background; re-run this script in a minute to see"
     echo "  the result (recent jobs, missing/have above, upgrade log lines below)."

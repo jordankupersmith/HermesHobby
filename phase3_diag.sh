@@ -18,6 +18,17 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+scurl() {  # scurl <secret-header> [curl args...] — header never in argv
+    # /proc/*/cmdline is world-readable, so a bearer token passed to curl as
+    # an argument was visible to every local user via `ps`. The secret header
+    # is fed to curl as a `-K -` config on a pipe instead, so the exec'd argv
+    # holds only the flags and the URL. The value comes from the service's
+    # own environment (never a double quote); a stray quote would break the
+    # config line and fail the probe — fail closed, no leak.
+    local hdr="$1"; shift
+    printf 'header = "%s"\n' "$hdr" | curl -K - "$@"
+}
+
 echo "=== A. what bash parses vs what the service holds (md5 only) ==="
 set -a; . "$ENVF" 2>/dev/null; set +a
 printf "bash    md5 : "; printf "%s" "${LITELLM_MASTER_KEY-}" | md5sum | cut -d" " -f1
@@ -64,10 +75,9 @@ echo "=== E. THE DECISIVE TEST — auth using the key from the SERVICE env ==="
 if [ -z "$svc_val" ]; then
   echo "  service env does NOT contain LITELLM_MASTER_KEY -> env not loaded."
 elif [ -n "$pid" ]; then
-  code=$(curl -s -m 60 -o /tmp/opencode_diag.json -w "%{http_code}" \
+  code=$(scurl "Authorization: Bearer $svc_val" -s -m 60 -o /tmp/opencode_diag.json -w "%{http_code}" \
     http://127.0.0.1:4000/v1/chat/completions \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $svc_val" \
     -d '{"model":"glm-5.3-flash","messages":[{"role":"user","content":"Reply with just: OK"}],"max_tokens":5}')
   echo "  HTTP $code"
   head -c 300 /tmp/opencode_diag.json; echo

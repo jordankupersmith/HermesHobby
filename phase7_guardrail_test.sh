@@ -565,45 +565,62 @@ fi
 # G17 — P8-A6 (fix M3, 2026-12-04): credentials must never appear in curl's
 # argv. /proc/*/cmdline is world-readable, so a `-H "X-Api-Key: $VAR"` (or
 # the Bearer / password equivalents) exposed the value to every local user
-# via ps. Every secret-bearing probe in phase7_diag.sh must go through the
-# scurl helper, which feeds the header to `curl -K -` on a pipe. Static and
-# offline: pattern greps only, no secret value is read or printed. The literal
-# diag-garbage-key bearer (a deliberate 401/403 negative probe, not a
-# secret) is intentionally not matched by these patterns.
-G17_DIAG=phase7_diag.sh
-if [ ! -f "$G17_DIAG" ]; then
-    fail "G17 $G17_DIAG missing"
-else
+# via ps. Every secret-bearing probe in the six scanned scripts (phase7_diag.sh,
+# library_status.sh, bazarr_status.sh, phase3_diag.sh, phase3_guardrail_test.sh,
+# phase4_diag.sh) must go through the scurl helper, which feeds the header (or
+# the qBittorrent password, in library_status.sh) to `curl -K -` on a pipe.
+# Static and offline: pattern greps only, no secret value is read or printed.
+# The literal diag-garbage-key / diag-garbage bearers (deliberate 401/403
+# negative probes, not secrets) carry no `$` variable and are intentionally not
+# matched by these patterns.
+G17_FILES="phase7_diag.sh library_status.sh bazarr_status.sh phase3_diag.sh phase3_guardrail_test.sh phase4_diag.sh"
+for g17_f in $G17_FILES; do
+    if [ ! -f "$g17_f" ]; then
+        fail "G17 $g17_f missing"
+        continue
+    fi
     g17_bad=""
     # negative: no secret-bearing curl -H argument may remain ($ after the
     # colon is what makes it a live value; quote-agnostic so a single-quoted
     # regression is caught too)
-    if grep -qE -- '-H .?X-Api-Key: *\$' "$G17_DIAG" 2>/dev/null; then
+    if grep -qE -- '-H .?X-Api-Key: *\$' "$g17_f" 2>/dev/null; then
         g17_bad="$g17_bad [X-Api-Key-in-curl-argv]"
     fi
-    if grep -qE -- '-H .?X-API-KEY: *\$' "$G17_DIAG" 2>/dev/null; then
+    if grep -qE -- '-H .?X-API-KEY: *\$' "$g17_f" 2>/dev/null; then
         g17_bad="$g17_bad [X-API-KEY-in-curl-argv]"
     fi
-    if grep -qE -- '-H .?Authorization: Bearer *\$' "$G17_DIAG" 2>/dev/null; then
+    if grep -qE -- '-H .?Authorization: Bearer *\$' "$g17_f" 2>/dev/null; then
         g17_bad="$g17_bad [Bearer-in-curl-argv]"
     fi
     # negative, generalised: no BARE curl invocation may name a secret
     # variable at all (word boundary so the scurl call lines do not match)
-    if grep -qE -- '(^|[^[:alnum:]_])curl.*\$(ASKEY|LMKEY|RKEY|BKEY)' "$G17_DIAG" 2>/dev/null; then
+    if grep -qE -- '(^|[^[:alnum:]_])curl.*\$(ASKEY|LMKEY|RKEY|BKEY|RDK|KEY|svc_val|LITELLM_MASTER_KEY)([^[:alnum:]_]|$)' "$g17_f" 2>/dev/null; then
         g17_bad="$g17_bad [secret-var-in-bare-curl-argv]"
+    fi
+    # negative: the qBittorrent password must never ride curl's argv, either as
+    # --data-urlencode or as a bare positional/PASS variable on a curl line
+    if grep -qE -- '--data-urlencode .*\$(1|PASS|QBPASS)([^[:alnum:]_]|$)' "$g17_f" 2>/dev/null; then
+        g17_bad="$g17_bad [password-in-data-urlencode-argv]"
+    fi
+    if grep -qE -- '(^|[^[:alnum:]_])curl.*\$1([^[:alnum:]_]|$)' "$g17_f" 2>/dev/null; then
+        g17_bad="$g17_bad [positional-secret-in-bare-curl-argv]"
     fi
     # positive: the safe replacement must exist, or the negatives pass
     # vacuously on a deleted probe
-    grep -Fq 'scurl() {' "$G17_DIAG" 2>/dev/null \
+    grep -Fq 'scurl() {' "$g17_f" 2>/dev/null \
         || g17_bad="$g17_bad [no-scurl-helper]"
-    grep -Fq 'curl -K - "$@"' "$G17_DIAG" 2>/dev/null \
+    grep -Fq 'curl -K - "$@"' "$g17_f" 2>/dev/null \
         || g17_bad="$g17_bad [scurl-does-not-pipe-to-curl-K-stdin]"
-    if [ -z "$g17_bad" ]; then
-        pass "G17 phase7_diag.sh keeps every credential out of curl's argv (secret headers ride scurl's curl -K - stdin config)"
-    else
-        fail "G17 credential-in-argv regression:$g17_bad"
+    if [ "$g17_f" = library_status.sh ]; then
+        grep -Fq 'data-urlencode = "password=%s"' "$g17_f" 2>/dev/null \
+            || g17_bad="$g17_bad [password-not-fed-via-curl-K-stdin]"
     fi
-fi
+    if [ -z "$g17_bad" ]; then
+        pass "G17 $g17_f keeps every credential out of curl's argv (secrets ride scurl's curl -K - stdin config)"
+    else
+        fail "G17 credential-in-argv regression in $g17_f:$g17_bad"
+    fi
+done
 
 echo
 echo "=== Phase 7 guardrail: VERIFY_FAILS=$FAILS ==="

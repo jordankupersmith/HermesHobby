@@ -69,12 +69,21 @@ ACTION=""
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# audit M3 — a secret must not ride curl's argv: /proc/*/cmdline is
+# world-readable, so a `-H` header carrying the API key exposed it to every
+# local user via `ps`. The secret header is fed to curl as a `-K -` config on
+# a pipe, so the exec'd argv holds only the flags and the URL.
+scurl() {  # scurl <secret-header> [curl args...] — header never in argv
+    local hdr="$1"; shift
+    printf 'header = "%s"\n' "$hdr" | curl -K - "$@"
+}
+
 RDK="$(grep -m1 '^RADARR_API_KEY=' "$ENVF" 2>/dev/null | cut -d= -f2-)"
 [ -n "${RDK:-}" ] || die "no RADARR_API_KEY in $ENVF — re-run phase5_apply.sh first"
-rd() { curl -sS -m 25 -H "X-Api-Key: $RDK" "$RD$1"; }
+rd() { scurl "X-Api-Key: $RDK" -sS -m 25 "$RD$1"; }
 
 test_all() {  # test_all [clientId] — POST /testall, prints validity per saved client
-    curl -sS -m 60 -X POST -H "X-Api-Key: $RDK" \
+    scurl "X-Api-Key: $RDK" -sS -m 60 -X POST \
          "$RD/api/v3/downloadclient/testall" \
       | FILTER="${1:-}" python3 -c '
 import json, os, sys
@@ -99,7 +108,7 @@ if not shown:
 }
 
 clients_valid() {  # prints 1 only if every enabled client reports isValid
-    curl -sS -m 60 -X POST -H "X-Api-Key: $RDK" \
+    scurl "X-Api-Key: $RDK" -sS -m 60 -X POST \
          "$RD/api/v3/downloadclient/testall" \
       | python3 -c '
 import json,sys
@@ -146,8 +155,20 @@ qb_pass() {
 }
 
 qb_clogin() {  # qb_clogin <password> — one attempt, prints "Ok."/"Fails."/ban text
-    qb /api/v2/auth/login --data-urlencode 'username=admin' \
-       --data-urlencode "password=$1" --data 'referer=http://localhost:8080/'
+    # audit M3 — the password must not ride curl's argv (/proc/*/cmdline is
+    # world-readable), so it travels in a `-K -` config on a pipe, like the
+    # header does in scurl(). The other two POST fields are unchanged:
+    # username and password are urlencoded, referer is a raw --data field.
+    local pw="$1" esc
+    esc="${pw//\\/\\\\}"        # a backslash must be escaped for the config
+    esc="${esc//\"/\\\"}"      # a double quote would break the config line
+    printf 'data-urlencode = "username=admin"\ndata-urlencode = "password=%s"\n' "$esc" \
+      | curl -sS -m 25 --compressed -b "$JAR" -c "$JAR" -K - \
+            -H 'Host: localhost:8080' \
+            -H 'Referer: http://localhost:8080/' \
+            -H 'Origin: http://localhost:8080' \
+            --data 'referer=http://localhost:8080/' \
+            "$QB/api/v2/auth/login"
 }
 
 qb_login() {
@@ -479,8 +500,8 @@ json.dump(c, open(sys.argv[2], "w"))
 open(sys.argv[3], "w").write("changed" if changed else "")
 PY
             if [ -s "$TMP/changed.$CID" ]; then
-                CODE="$(curl -sS -o "$TMP/put.$CID.json" -w '%{http_code}' -m 30 -X PUT \
-                    -H "X-Api-Key: $RDK" -H 'Content-Type: application/json' \
+                CODE="$(scurl "X-Api-Key: $RDK" -sS -o "$TMP/put.$CID.json" -w '%{http_code}' -m 30 -X PUT \
+                    -H 'Content-Type: application/json' \
                     --data @"$TMP/fixed.$CID.json" \
                     "$RD/api/v3/downloadclient/$CID")"
                 echo "  PUT downloadclient/$CID -> HTTP $CODE (202 = saved)"
@@ -585,8 +606,8 @@ for f in c.get("fields") or []:
 json.dump(c, open(sys.argv[3], "w"))
 print("  #%s password field %s" % (c.get("id"), "set" if hit else "MISSING"))
 PY
-            CODE="$(curl -sS -o "$TMP/put.$CID.json" -w '%{http_code}' -m 30 -X PUT \
-                -H "X-Api-Key: $RDK" -H 'Content-Type: application/json' \
+            CODE="$(scurl "X-Api-Key: $RDK" -sS -o "$TMP/put.$CID.json" -w '%{http_code}' -m 30 -X PUT \
+                -H 'Content-Type: application/json' \
                 --data @"$TMP/pwfix.$CID.json" \
                 "$RD/api/v3/downloadclient/$CID")"
             echo "  PUT downloadclient/$CID -> HTTP $CODE (202 = saved)"
@@ -723,13 +744,12 @@ PY
         echo "  no parked queue entry for movieId $MID — searching anyway"
     fi
     for QID in ${QIDS:-}; do
-        CODE="$(curl -sS -o /dev/null -w '%{http_code}' -m 30 -X DELETE \
-            -H "X-Api-Key: $RDK" \
+        CODE="$(scurl "X-Api-Key: $RDK" -sS -o /dev/null -w '%{http_code}' -m 30 -X DELETE \
             "$RD/api/v3/queue/$QID?removeFromClient=false&blocklist=false")"
         echo "  DELETE queue/$QID -> HTTP $CODE (200/202 = removed, not blocklisted)"
     done
-    CODE="$(curl -sS -o "$TMP/search.json" -w '%{http_code}' -m 30 -X POST \
-        -H "X-Api-Key: $RDK" -H 'Content-Type: application/json' \
+    CODE="$(scurl "X-Api-Key: $RDK" -sS -o "$TMP/search.json" -w '%{http_code}' -m 30 -X POST \
+        -H 'Content-Type: application/json' \
         -d "{\"name\":\"MoviesSearch\",\"movieIds\":[$MID]}" \
         "$RD/api/v3/command")"
     echo "  POST command MoviesSearch movieIds=[$MID] -> HTTP $CODE (201 = queued)"

@@ -62,6 +62,18 @@ pass() { echo "  [PASS] $*"; }
 fail() { echo "  [FAIL] $*"; FAILS=$((FAILS + 1)); }
 note() { echo "  [note] $*"; }
 
+# scurl() {  # scurl <secret-header> [curl args...] — header never in argv
+# /proc/*/cmdline is world-readable, so a bearer token passed to curl as an
+# argument was visible to every local user via `ps`. The secret header is
+# fed to curl as a `-K -` config on a pipe instead, so the exec'd argv holds
+# only the flags and the URL. Values come from the 600 root-readable env
+# files (never a double quote); a stray quote would break the config line
+# and fail the probe — fail closed, no leak.
+scurl() {
+    local hdr="$1"; shift
+    printf 'header = "%s"\n' "$hdr" | curl -K - "$@"
+}
+
 echo "=== Phase 4 live smoke (read-only) ==="
 echo
 
@@ -140,8 +152,7 @@ else
 
     echo
     echo "--- S5: api server /v1/models with the real key (value never printed)"
-    code=$(curl -s -m 10 -o "$OUTDIR/p4_models.json" -w '%{http_code}' \
-        -H "Authorization: Bearer $ASKEY" \
+    code=$(scurl "Authorization: Bearer $ASKEY" -s -m 10 -o "$OUTDIR/p4_models.json" -w '%{http_code}' \
         http://127.0.0.1:8642/v1/models || echo 000)
     echo "  HTTP $code"
     NMD="$(grep -o '"id"' "$OUTDIR/p4_models.json" 2>/dev/null | wc -l || echo 0)"
@@ -153,9 +164,8 @@ fi
 if [ "$HOLD" = 0 ] && [ -n "$LMKEY" ]; then
     echo
     echo "--- S6: chat completion end-to-end (hermes apiserver -> litellm -> OpenCode Go)"
-    code=$(curl -s -m 120 -o "$OUTDIR/p4_chat.json" -w '%{http_code}' \
+    code=$(scurl "Authorization: Bearer $ASKEY" -s -m 120 -o "$OUTDIR/p4_chat.json" -w '%{http_code}' \
         -H "Content-Type: application/json" \
-        -H "Authorization: Bearer $ASKEY" \
         -H "X-Hermes-Session-Key: diag-smoke-a" \
         -d '{"model":"glm-5.3-flash","messages":[{"role":"user","content":"Reply with just: OK"}],"max_tokens":10}' \
         http://127.0.0.1:8642/v1/chat/completions || echo 000)
@@ -172,7 +182,7 @@ if [ "$HOLD" = 0 ] && [ -n "$LMKEY" ]; then
 
     echo
     echo "--- S7: per-user session separation (two X-Hermes-Session-Key values)"
-    SESSIONS1="$(curl -s -m 10 -H "Authorization: Bearer $ASKEY" http://127.0.0.1:8642/api/sessions 2>/dev/null || true)"
+    SESSIONS1="$(scurl "Authorization: Bearer $ASKEY" -s -m 10 http://127.0.0.1:8642/api/sessions 2>/dev/null || true)"
     SESSIONS="$SESSIONS1"
     echo "$SESSIONS" > "$OUTDIR/p4_sessions.json"
     NS="$(grep -o 'diag-smoke' "$OUTDIR/p4_sessions.json" 2>/dev/null | wc -l || echo 0)"
@@ -209,8 +219,7 @@ fi
 echo
 echo "--- S9: phase 3 baseline — litellm /v1/models via LITELLM_MASTER_KEY"
 if [ -n "$LMKEY" ]; then
-    code=$(curl -s -m 10 -o "$OUTDIR/p4_litellm_models.json" -w '%{http_code}' \
-        -H "Authorization: Bearer $LMKEY" \
+    code=$(scurl "Authorization: Bearer $LMKEY" -s -m 10 -o "$OUTDIR/p4_litellm_models.json" -w '%{http_code}' \
         http://127.0.0.1:4000/v1/models || echo 000)
     echo "  HTTP $code"
     NM3="$(grep -o '"id"' "$OUTDIR/p4_litellm_models.json" 2>/dev/null | wc -l || echo 0)"

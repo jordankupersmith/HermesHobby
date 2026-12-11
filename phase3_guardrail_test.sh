@@ -32,6 +32,18 @@ note() { echo "  [note] $*"; }
 
 section() { echo; echo "=============================================================="; echo " $*"; echo "=============================================================="; }
 
+# scurl() {  # scurl <secret-header> [curl args...] — header never in argv
+# /proc/*/cmdline is world-readable, so a bearer token passed to curl as an
+# argument was visible to every local user via `ps`. The secret header is
+# fed to curl as a `-K -` config on a pipe instead, so the exec'd argv holds
+# only the flags and the URL. The value comes from the environment (never a
+# double quote); a stray quote would break the config line and fail the
+# probe — fail closed, no leak.
+scurl() {
+    local hdr="$1"; shift
+    printf 'header = "%s"\n' "$hdr" | curl -K - "$@"
+}
+
 section "Phase 3 guardrail test (static, offline)"
 echo " config : $CFG"
 echo " apply  : $APPLY (bind/wildcard cross-check)"
@@ -326,8 +338,8 @@ elif [ -z "${LITELLM_MASTER_KEY:-}" ]; then
     note "skipped — LITELLM_MASTER_KEY not set in environment (needed to auth)"
 else
     # L1 — allowed models listed/routable on the live proxy
-    code="$(curl -s -o /tmp/opencode/phase3_models.json -w '%{http_code}' \
-        --max-time 15 -H "Authorization: Bearer $LITELLM_MASTER_KEY" "$BASE_URL/v1/models" || echo 000)"
+    code="$(scurl "Authorization: Bearer $LITELLM_MASTER_KEY" -s -o /tmp/opencode/phase3_models.json -w '%{http_code}' \
+        --max-time 15 "$BASE_URL/v1/models" || echo 000)"
     if [ "$code" = "200" ] \
        && grep -q '"id":"glm-5.3-flash"' /tmp/opencode/phase3_models.json \
        && grep -q '"id":"kimi-k2.7-code"' /tmp/opencode/phase3_models.json \
@@ -338,8 +350,8 @@ else
         fail "L1 live: /v1/models unexpected (http=$code); see /tmp/opencode/phase3_models.json"
     fi
     # L2 — a disallowed model is rejected by the live proxy
-    code="$(curl -s -o /tmp/opencode/phase3_reject.json -w '%{http_code}' \
-        --max-time 30 -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+    code="$(scurl "Authorization: Bearer $LITELLM_MASTER_KEY" -s -o /tmp/opencode/phase3_reject.json -w '%{http_code}' \
+        --max-time 30 \
         -H 'Content-Type: application/json' \
         -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' \
         "$BASE_URL/v1/chat/completions" || echo 000)"
