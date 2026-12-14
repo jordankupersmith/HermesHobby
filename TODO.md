@@ -720,8 +720,8 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       redacted (M4).
 - [x] **Phase 8 build items are closed** (P8-A6 as written, P8-A7, P8-C1, P8-D3,
       P8-M2 batches A/B1/B2/B3, M5 regressions and the diag sudo fix). P8-A5's
-      registry digest re-check (manual §12c) is still an owner-run item; it is not
-      claimed done here.
+      registry digest re-check (manual §12c) was run on 2026-12-14: all nine tags
+      resolved to the pinned digests (MATCH), so no re-pin was needed.
 - [x] **Post-1.0.0 — `test_rd_hardlinks.py` private work dir (2026-12-10, FIX 95).**
       The test wrote its helper into the tracked `tests/` tree at a fixed path,
       which made concurrent guardrail runs collide and left an untracked file
@@ -766,8 +766,10 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       `sudo bash library_status.sh "<title>"` on the live host — the
       media-vm/Jellyfin section now actually probes and reports the real
       file/library state instead of a false "not answering".
-- [ ] **Move the pre-rewrite git bundle to the backup destination.** The bundle is at
-      `/tmp/opencode/pre-rewrite/` and is not yet under `/var/backups/systembuild/`.
+- [x] **Move the pre-rewrite git bundle to the backup destination.** Moved 2026-12-14
+      to `/var/backups/systembuild/pre-rewrite-2026-12-09-2100.bundle` (root:root 0600)
+      with `install`, sha256 verified as `30800b2f…b564` before the
+      `/tmp/opencode/pre-rewrite/` source was deleted.
 - [x] **Confirm the backup passphrase is in the password manager.** The archive is
       unrecoverable without it. Confirmed by the owner 2026-12-14.
 - [x] **Telegram "movie ready" notice waits for subtitle processing** — implemented
@@ -931,9 +933,11 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       - Every `image:` in `phase5_compose.yaml` is `<repo>@sha256:<digest>`; the
         tag of record stays as a comment on the same line. Gate: `phase8_guardrail_test.sh`
         G6 (9/9 pinned) and the phase 5 guardrail's digest assertions.
-      - **Not re-verified live this session:** the digests were not re-resolved
-        against the registries (`docker buildx imagetools inspect`). Owner-run
-        re-check before the v1.0.0 tag: `phase5_manual_steps.md` §12c.
+      - **Re-verified live 2026-12-14:** every one of the nine tags was resolved with
+        `docker buildx imagetools inspect` inside `media-vm` and MATCHED its
+        `@sha256:` pin of record (gluetun v3.40.0, qbittorrent 5.0.4, prowlarr 1.32.2,
+        radarr 5.20.2, lidarr 2.9.6, sonarr 4.0.11, bazarr 1.5.6, jellyfin 12.4,
+        jellyseerr 2.1.0). No re-pin was needed; method: `phase5_manual_steps.md` §12c.
 
 - [x] **P8-D3 — Phase 8 gates (offline + live read-only).**
       - `phase8_guardrail_test.sh` G0–G10 (licence, fix 78 subtitle policy,
