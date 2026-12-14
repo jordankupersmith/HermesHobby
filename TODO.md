@@ -768,8 +768,8 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       file/library state instead of a false "not answering".
 - [ ] **Move the pre-rewrite git bundle to the backup destination.** The bundle is at
       `/tmp/opencode/pre-rewrite/` and is not yet under `/var/backups/systembuild/`.
-- [ ] **Confirm the backup passphrase is in the password manager.** The archive is
-      unrecoverable without it. Not yet confirmed.
+- [x] **Confirm the backup passphrase is in the password manager.** The archive is
+      unrecoverable without it. Confirmed by the owner 2026-12-14.
 - [x] **Telegram "movie ready" notice waits for subtitle processing** — implemented
       as FIX 101 (2026-12-11); see *Open — assistant / notifications*.
 
