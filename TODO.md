@@ -712,7 +712,8 @@ qBt API key) to that same harvest when Phase 6 starts. Never echo values.
       - **Action (owner-approved option A, 2026-12-14):** the WEB 480p group was allowed in profile 4 **in addition to** everything already allowed (480p is last in quality order, so it is only a fallback). Backup: `/var/backups/radarr/qualityprofile-4-20261214T103101.json`. MoviesSearch then grabbed `Un.novio.para.mi.mujer.2022.WEBRip.x264-YG` at 09:31Z.
       - **Current state:** the torrent is `forcedDL` at ~99.9% with ~1 MB missing; trackers report 3 seeds but none connect, and `qbt_admin.sh --status` says `connection status: connected` (so the swarm is dead, not the VPN). A recheck found the missing pieces, and force-start keeps retrying.
       - **If it completes:** Radarr imports it, then the assistant reconciles the two `expired` rows (ids 6 and 9) to `ready` and sends one *Lista para ver* notice (subtitle gate may delay it). **If it never completes:** blocklist the queue row and accept that the title has no healthy source, or find another release.
-      - **Caveat:** profile 4 has `upgradeAllowed=false`, so a 480p file will never be auto-upgraded; a later 1080p release needs a manual delete + re-search.
+      - **Upgrade hunting enabled (2026-12-14):** profile 4 now has `upgradeAllowed=true` (backup: `/var/backups/radarr/qualityprofile-4-20261214T174450.json`), cutoff `Bluray-1080p` (id 7). A 480p file is below cutoff, so Radarr searches for a 1080p upgrade on its own and stops at Bluray-1080p. Side effect: every profile-4 movie below cutoff is now upgrade-searched (existing 1080p/Remux files are at/above cutoff and untouched).
+      - **Check on 2026-12-16 (2 days):** if the torrent is still ~99.9%, blocklist it and decide whether to accept the title as unavailable; if it completed, confirm the Radarr import and the assistant's single *Lista para ver* notice.
 
 ## Phase 8 — DONE (2026-12-10, released as `v1.0.0`)
 
