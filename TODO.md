@@ -772,6 +772,19 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       `/tmp/opencode/pre-rewrite/` source was deleted.
 - [x] **Confirm the backup passphrase is in the password manager.** The archive is
       unrecoverable without it. Confirmed by the owner 2026-12-14.
+- [ ] **CI — offline workflow failure reported 2026-12-14 (investigate later).**
+      The `offline` GitHub Actions workflow (`.github/workflows/offline.yml`,
+      runs all `tests/test_*.py` plus every `phase*_guardrail_test.sh`) was
+      reported RED by the owner. It could not be reproduced locally on this
+      checkout (Python 3.14.4 / bash 5.3): every one of the 22 Python suites
+      and all six guardrails exited `VERIFY_FAILS=0` here, including
+      `phase7_guardrail_test.sh` and `phase8_guardrail_test.sh` with
+      `PHASE8_ALLOW_PRE_REWRITE=1`. Likely causes to check when this is picked
+      up: runner Python version (3.12 vs 3.14) behaviour, the shallow checkout
+      (`git ls-files` / `safe.directory` in `test_phase7_e2e.py`), a
+      flaky/slow suite hitting the implicit step timeout, or an environment
+      difference in `/tmp/opencode/f61`. Capture the actual failing step + log
+      before changing anything; do not loosen a guardrail to make it green.
 - [x] **Telegram "movie ready" notice waits for subtitle processing** — implemented
       as FIX 101 (2026-12-11); see *Open — assistant / notifications*.
 
