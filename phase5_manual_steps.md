@@ -688,6 +688,12 @@ python3 tests/test_rd.py               # Radarr movieCategory vs silently-droppe
 Run them before changing a helper; they are the regression net for the day-2
 scripts, exactly as the guardrail is for apply/diag.
 
+> **PyYAML (2026-12-14):** the guardrail prefers the strict PyYAML path and
+> falls back to bash/grep when it is absent. CI installs PyYAML and also
+> re-runs the suite with a `python3 -S` shim so the fallback stays pinned.
+> On a machine without PyYAML the suite must still end `VERIFY_FAILS=0`; a
+> red fallback run means the fallback drifted, not that the stack is broken.
+
 > **Known stale assertions (pre-existing, not caused by fixes 24–34).** Four G10/G12 checks still
 > encode Round-1 behavior that Rounds 2–3 superseded:
 >
@@ -1842,6 +1848,16 @@ back and because **12.x requires a full library scan afterwards**.
 5. **Re-test the TV**: *Play* a title on the Tizen app. The 12.z client against
    a 12.4 server is the supported combination; if playback still fails, capture
    the wire (`diagnose_tv_playback.sh`) before changing anything else.
+6. **Free space before an upgrade (fix 105, 2026-12-15).** Jellyfin 12.4 will not
+   start with less than **2 GiB** free at `/config/data`; it restart-loops
+   (exit 139) with `The path /config/data has insufficient free space ...
+   Required: 2GiB`. Apply now checks for the 2 GiB floor **plus** the backup
+   space before it writes the tarball or stops Jellyfin. Check first with
+   `df -h /data`. Free space by deleting seed copies or other large files you
+   no longer need; never delete the `jellyfin-backup-*` tarballs to make room.
+   Apply also compares the running image with the digest pin in
+   `/opt/media-stack/docker-compose.yml`, so a healthy Jellyfin is no longer
+   stopped on every apply.
 
 ### 10i. Media normalization (fix 59 — one audio, no TrueHD, es-LA subtitles)
 
@@ -2620,6 +2636,43 @@ browser. Do not add a LAN publish rule for `:8080`.
 credentials (Bazarr, Radarr, OpenSubtitles, qBt). Delete them, and rotate the
 credentials if they were ever readable by another user. Never copy or print
 them.
+
+### 10l. Media rename — guest `VM_IP` and the pre-flight Radarr reconcile (fix 103 / fix 104, 2026-12-15)
+
+**fix 103 — the embedded renamer must learn `VM_IP` inside the VM.** `phase5_apply.sh`
+writes the media-rename and media-research scripts through a quoted heredoc that
+runs inside `media-vm`. The heredoc used the host-only `${VM_IP}`, which is empty
+in the guest, so `/etc/media-research.env` was written as
+`RADARR_URL=http://:7878` and the renamer could not reach Radarr. The embedded
+script now reads `VM_IP` from `/opt/media-stack/.env`, fails closed if it cannot
+determine it, and validates both consumers (media-rename and
+`/etc/media-research.env`). If apply stops with a `VM_IP` error, check that
+`/opt/media-stack/.env` holds the LAN address, then re-run apply.
+
+**fix 104 — media-rename asks Radarr before it renames on disk.** The renamer
+used to rename the file first and sync Radarr afterwards. When Radarr's record
+was stale, its scan dropped `movieFile`, the sync failed, the rename was rolled
+back, and `hasFile` stayed `false` until someone rescanned by hand (the
+*Paper Tiger* case, Radarr id 13). In `--apply` mode it now checks the Radarr
+record before the `hasFile` filter. A record is consistent when `hasFile` is set,
+the `movieFile` path exists on disk, its directory is the movie's `path`, and its
+`relativePath` is the file's basename. An inconsistent record triggers
+`RescanMovie`; the renamer polls the command for up to 120 s and re-reads the
+movie. If the record is still inconsistent, the log shows
+`action=skip id=N reason=radarr-no-file radarr=rescan`, the disk is not touched,
+and the run continues.
+
+To check a title by hand, read the record from the VM:
+
+```bash
+sudo bash /usr/local/sbin/phase5/phase5_diag.sh        # S11 covers the rename state
+sudo journalctl -u media-rename.service -n 50 --no-pager
+```
+
+If you see `reason=radarr-no-file`, rescan the movie in Radarr
+(*Refresh & Scan* on the movie page) and let the next timer run retry it. Do not rename the
+file by hand: the renamer owns the path and the rollback map.
+
 
 ## Step 11 — Phase 8: encrypted weekly backup (`phase8_backup.sh`, P8-C1)
 

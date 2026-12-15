@@ -690,8 +690,28 @@ apply): `RADARR_URL` / `RADARR_API_KEY`, `BAZARR_URL` / `BAZARR_API_KEY`,
 `/api/v2/torrents/info` — add a `QBITTORRENT_USER`/`QBITTORRENT_PASS` pair (or a
 qBt API key) to that same harvest when Phase 6 starts. Never echo values.
 
+## Open — media stack (fixes 103–105, 2026-12-15)
+
+- [x] **fix 103 — empty `VM_IP` inside the media-rename heredoc (2026-12-15).** The quoted heredoc that runs in `media-vm` used the host-only `${VM_IP}`, so `/etc/media-research.env` was written as `RADARR_URL=http://:7878`. **Fix:** the embedded script reads `VM_IP` from `/opt/media-stack/.env`, fails closed if it cannot determine it, and validates both consumers. **Evidence:** guardrail **G40** (7 mutations verified); live apply and diag both `VERIFY_FAILS=0`.
+- [x] **fix 104 — media-rename reconciles Radarr before renaming on disk (2026-12-15).** Incident: *Paper Tiger* (Radarr id 13) had a stale file record, so the rename was rolled back and `hasFile` stayed `false` until an operator rescanned. **Fix:** in `--apply` mode the renamer checks `radarr_file_ok(m)` and, if it fails, runs `RescanMovie`, polls up to 120 s and re-reads the movie. A record that is still inconsistent is skipped with `reason=radarr-no-file radarr=rescan` and the disk is not touched. **Evidence:** `tests/test_media_rename.py` 134 checks; guardrail **G41** (6 mutations verified).
+- [x] **fix 105 — Jellyfin upgrade block: tag-based version check, SIGPIPE readiness check, no free-space preflight (2026-12-15).** Found when `/data` ran out of space (396 MiB free) and Jellyfin 12.4 restart-looped (exit 139) on `insufficient free space ... Required: 2GiB`. **Fix:** (1) compare the running image reference with the digest pin in `/opt/media-stack/docker-compose.yml` (tag comparison kept as fallback), so a healthy Jellyfin is no longer stopped for 300 s on every apply; (2) `grep -E ... >/dev/null` replaces `docker logs | grep -q`, which failed under `pipefail` with SIGPIPE (141); (3) require 2 GiB plus the backup space before the tarball and before `docker stop jellyfin`. **Evidence:** guardrail **G44** (9 mutations verified); YAML and no-PyYAML runs `VERIFY_FAILS=0`.
+  - [ ] **Live verification pending — re-run the Rule 3 cycle for fix 105:** `sudo bash phase5_step1_install.sh`, `sudo bash /usr/local/sbin/phase5/phase5_apply.sh`, `sudo bash /usr/local/sbin/phase5/phase5_diag.sh`. Done when apply and diag both report `VERIFY_FAILS=0` and apply does not stop a healthy Jellyfin.
+- [ ] **Follow-up — hardlinks are broken by media-normalize (opened 2026-12-15, NOT fixed).** media-normalize rewrites library files atomically, which breaks the torrent↔library hardlink, so seed copies stay full-size and space doubles (36G of seeds duplicated 48G of media on 2026-12-15). **Options to decide:** drop or pause a seed copy once its title is normalized and verified, or add a hardlink-repair step.
+- [ ] **Follow-up — cosmetic apply noise (opened 2026-12-15, NOT fixed).** `phase5_apply.sh` prints `caddy.service: command not found` because a backtick-containing comment sits in an unquoted heredoc. Caddy is active; this is cosmetic only.
+- [ ] **Keep until verified (opened 2026-12-15).** Keep the Jellyfin backup tarballs (`/data/config/jellyfin-backup-*.tar.gz`) until a title plays on the TV. A full library scan is still required after the 12.x upgrade (manual Step 10h).
+
 ## Open — assistant / notifications
 
+- [x] **`media_remove.sh` Radarr import-exclusion endpoint fix — done offline (FIX 102, 2026-12-14).**
+      - **Defect:** the plan read and the post-delete read-back used `/api/v3/importlist/exclusion`, which returns HTTP 404 on the live Radarr. **Fix:** one `EXCLUSION_PATH = "/api/v3/importlistexclusion"` constant, used for both reads. The DELETE (`/api/v3/movie/<id>?deleteFiles=true&addImportExclusion=true`) was already correct and is unchanged. The failed run wrote nothing; the 404 came from the read.
+      - **Evidence (offline):** `tests/test_media_remove.py` mocks the real path, 404s the legacy path and asserts it is never called, and covers a forced 404 with zero writes. **122 checks green.**
+      - **Still owed:** a live plan-only run of `sudo bash media_remove.sh "<title>"` (no `--apply`) on the host, owner-run. Not run in this session.
+- [ ] **Owner deploy pending — FIX 102 (media_remove endpoint fix + second Telegram bot).** Opened 2026-12-14. Nothing below was run live.
+      - **Not run:** `sudo bash phase6_step1_install.sh`, `sudo bash /usr/local/sbin/phase6/phase6_apply.sh` (V11), `sudo bash /usr/local/sbin/phase6/phase6_diag.sh` (S11, `getMe` per bot), a `media-assistant.service` restart, and `sudo bash /usr/local/sbin/phase7/phase7_apply.sh`. `sudo` needs interactive auth in this session.
+      - **Offline evidence:** `tests/test_media_assistant.py` 151 tests green; `phase6_guardrail_test.sh` G4 extended and G14 added, 7/7 mutations caught; `tests/test_media_remove.py` 122 checks green.
+      - **Operator steps for the second bot:** QUICKSTART.md, Phase 6, "Adding a second bot". The service stays gated on the primary pair.
+      - **Done when:** the owner runs the steps above, and apply and diag both report `VERIFY_FAILS=0`.
+- [x] **Telegram second bot — implemented offline (FIX 102, 2026-12-14).** Bot registry from `TELEGRAM_BOT_TOKEN`/`TELEGRAM_ALLOWED_IDS` (primary, `owner`) plus indexed extras `TELEGRAM_BOT_TOKEN_<N>`/`TELEGRAM_ALLOWED_IDS_<N>`/`TELEGRAM_BOT_LABEL_<N>`. Per-bot poller, offset, allowlist and sending token; `media_requests.bot_key` (forward-only). Live deployment is the open item above.
 - [x] **Delay the Telegram ready notice until subtitle processing finishes** — added 2026-12-09, owner-requested. **Implemented as FIX 101 (2026-12-11).**
       - **Behaviour:** `bazarr_subtitles_finished(req)` is a `missing_subtitles`-based helper. It is True when Bazarr's `missing_subtitles` is empty or absent, or when Bazarr has no record or the call fails. It is False only for a non-empty `missing_subtitles` list. It deliberately does not gate on the es-LA present list (*La bola negra*: Bazarr can list es-LA as present for a file it did not write).
       - **Grace:** `SUBTITLE_GRACE_SECONDS` = 3600 s by default, env-overridable, measured from `import_at`. Once the grace has elapsed the notice is sent even if subtitles are still pending.
@@ -714,6 +734,7 @@ qBt API key) to that same harvest when Phase 6 starts. Never echo values.
       - **If it completes:** Radarr imports it, then the assistant reconciles the two `expired` rows (ids 6 and 9) to `ready` and sends one *Lista para ver* notice (subtitle gate may delay it). **If it never completes:** blocklist the queue row and accept that the title has no healthy source, or find another release.
       - **Upgrade hunting enabled (2026-12-14):** profile 4 now has `upgradeAllowed=true` (backup: `/var/backups/radarr/qualityprofile-4-20261214T174450.json`), cutoff `Bluray-1080p` (id 7). A 480p file is below cutoff, so Radarr searches for a 1080p upgrade on its own and stops at Bluray-1080p. Side effect: every profile-4 movie below cutoff is now upgrade-searched (existing 1080p/Remux files are at/above cutoff and untouched).
       - **Check on 2026-12-16 (2 days):** if the torrent is still ~99.9%, blocklist it and decide whether to accept the title as unavailable; if it completed, confirm the Radarr import and the assistant's single *Lista para ver* notice.
+      - **Status 2026-12-14 (end of session): OPEN.** Live triage still needs root (`sudo` needs interactive auth in this session), so the torrent state and the 2026-12-16 check have not been re-read here. Nothing in this item has been re-verified since the 09:31Z grab.
 
 ## Phase 8 — DONE (2026-12-10, released as `v1.0.0`)
 
@@ -779,19 +800,22 @@ Plan of record: `/home/USERNAME/.opencode/plan/2026-12-04-phase8-plan.md`.
       `/tmp/opencode/pre-rewrite/` source was deleted.
 - [x] **Confirm the backup passphrase is in the password manager.** The archive is
       unrecoverable without it. Confirmed by the owner 2026-12-14.
-- [ ] **CI — offline workflow failure reported 2026-12-14 (investigate later).**
+- [x] **CI — offline workflow failure reported 2026-12-14 (root cause found and fixed 2026-12-14).**
       The `offline` GitHub Actions workflow (`.github/workflows/offline.yml`,
       runs all `tests/test_*.py` plus every `phase*_guardrail_test.sh`) was
-      reported RED by the owner. It could not be reproduced locally on this
-      checkout (Python 3.14.4 / bash 5.3): every one of the 22 Python suites
-      and all six guardrails exited `VERIFY_FAILS=0` here, including
-      `phase7_guardrail_test.sh` and `phase8_guardrail_test.sh` with
-      `PHASE8_ALLOW_PRE_REWRITE=1`. Likely causes to check when this is picked
-      up: runner Python version (3.12 vs 3.14) behaviour, the shallow checkout
-      (`git ls-files` / `safe.directory` in `test_phase7_e2e.py`), a
-      flaky/slow suite hitting the implicit step timeout, or an environment
-      difference in `/tmp/opencode/f61`. Capture the actual failing step + log
-      before changing anything; do not loosen a guardrail to make it green.
+      reported RED by the owner. **Root cause:** the runner's setup-python has
+      no PyYAML, so `phase5_guardrail_test.sh` took its bash/grep fallback;
+      that path had drifted (G3's fixed `grep -A3/-A2` offsets no longer
+      reached the `profiles: ["vpn"]` lines in `phase5_compose.yaml`) and the
+      G4/G5/G6 embedded Python printed `ERR:No module named 'yaml'` but exited
+      0, so the `|| echo nopy` grep fallbacks never ran. Reproduced in a clean
+      clone of the failing commit with a `python3 -S` shim: `VERIFY_FAILS=5`
+      (the guardrail step ran 40 s and died, matching phase5's ~40 s runtime).
+      **Fix:** `.github/workflows/offline.yml` installs PyYAML (the strict
+      path) and re-runs phase5 with the shim to pin the fallback;
+      `phase5_guardrail_test.sh` extracts the service block with awk and
+      exits non-zero on a missing `yaml` module. Mutation-tested 4/4; the whole
+      offline stack (phase3–8 plus the no-PyYAML phase5 run) is green.
 - [x] **Telegram "movie ready" notice waits for subtitle processing** — implemented
       as FIX 101 (2026-12-11); see *Open — assistant / notifications*.
 
