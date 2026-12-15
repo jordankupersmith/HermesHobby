@@ -635,6 +635,69 @@ fi
 grep -Fq 'IPAddressAllow=127.0.0.0/8 ${LAN_SUBNET} ${VM_IP}' "$APPLY" \
     && pass "Caddy drop-in sandbox: IPAddressDeny=any + narrow allow-list" \
     || { fail "Caddy drop-in IP-level sandbox missing"; CHK_OK=0; }
+# fix 107 — a raw backtick inside an UNQUOTED heredoc is a COMMAND
+# SUBSTITUTION: the shell RUNS the text between the backticks when it writes
+# the file. The caddy drop-in heredoc (<<CADDYUNITEOF) carried the comment
+#   # `caddy.service active` / the 8443 listener if it never binds).
+# so EVERY apply printed "caddy.service: command not found" (fix 107).
+# The scan below is GENERIC (not a caddy-specific grep): EVERY unquoted
+# heredoc body in phase5_apply.sh is checked for an UNESCAPED backtick. An
+# escaped \` stays literal and is allowed; a quoted heredoc (<<'EOF') is never
+# interpolated, so it is exempt.
+BT_SCAN="$(python3 - "$APPLY" <<'BTSCANEOF' 2>/dev/null
+import re
+import sys
+HEREDOC_RE = re.compile(r"<<(?P<dash>-?)(?P<quote>['\"]?)(?P<word>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)")
+try:
+    lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().split("\n")
+except Exception:
+    print("RESULT:BAD")
+    sys.exit(0)
+findings = []
+nunq = 0
+i = 0
+n = len(lines)
+while i < n:
+    starts = list(HEREDOC_RE.finditer(lines[i]))
+    if not starts:
+        i += 1
+        continue
+    pos = i + 1
+    for m in starts:
+        delim = m.group("word")
+        quoted = bool(m.group("quote"))
+        strip = m.group("dash") == "-"
+        j = pos
+        while j < n:
+            cand = lines[j].lstrip("\t") if strip else lines[j]
+            if cand == delim:
+                break
+            j += 1
+        body = lines[pos:j]
+        if not quoted:
+            nunq += 1
+            for k, bl in enumerate(body):
+                if re.search(r"(?<!\\)`", bl):
+                    findings.append("apply line %d: <<%s body line %d: %s"
+                                    % (i + 1, delim, k + 1, bl.strip()))
+        pos = j + 1
+    i = pos
+if findings:
+    for f in findings:
+        print("BT: " + f)
+    print("RESULT:BAD")
+else:
+    print("SCANNED: %d unquoted heredoc(s)" % nunq)
+    print("RESULT:OK")
+BTSCANEOF
+)"
+if grep -q '^RESULT:OK$' <<<"$BT_SCAN"; then
+    pass "fix 107: no raw backtick in any unquoted heredoc body ($(sed -n 's/^SCANNED: //p' <<<"$BT_SCAN"))"
+else
+    fail "fix 107: a raw backtick in an unquoted heredoc body is a command substitution (it printed 'caddy.service: command not found')"
+    sed 's/^/         /' <<<"$BT_SCAN"
+    CHK_OK=0
+fi
 [ "$CHK_OK" -eq 1 ] && pass "G9 complete: LAN surface = Jellyfin + family requests UI"
 
 # ======================================================================
@@ -3324,6 +3387,103 @@ else
     CHK_OK=0
 fi
 [ "$CHK_OK" -eq 1 ] && pass "G44 complete: fix 105 present (identity check, pipefail-safe readiness, 2 GiB preflight)"
+
+# ======================================================================
+section "G45 - 2026-12-15 fix 106 (normalizer defers files shared with a seeding torrent)"
+# Why (2026-12-15): /data inside media-vm is an ext4 HARDLINK layout.
+# Radarr/Sonarr import a finished torrent by HARDLINKING /data/torrents/<...>
+# to /data/media/<...>, so the library path and the seeding copy are ONE inode
+# with TWO directory entries and the title costs its size ONCE.
+# media-normalize remuxes into ".$base.norm.$ext" and then `mv -f` over the
+# library path. That atomic replace gives the library path a NEW inode while
+# the seeding copy keeps the OLD full-size inode, so the title is paid for
+# TWICE (observed: 36G of seeds duplicating 48G of media).
+# The owner's decision is DEFER: never rewrite a file that is still shared with
+# a torrent. Skip it, write NO "normalized" state, retry every sweep; when
+# qBittorrent removes the torrent, nlink drops to 1 and the next sweep
+# normalizes it. Nothing is deleted automatically.
+CHK_OK=1
+
+NORM_START="$(grep -nF "<<'MEDNORMEOF'" "$APPLY" | head -n1 | cut -d: -f1 || true)"
+NORM_SEC=""
+if [ -n "${NORM_START:-}" ]; then
+    NORM_SEC="$(sed -n "$((NORM_START+1)),/^MEDNORMEOF$/p" "$APPLY" | sed '$d')"
+fi
+if [ -z "$NORM_SEC" ]; then
+    fail "G45 the media-normalize heredoc (MEDNORMEOF) is missing from phase5_apply.sh — fix 106 cannot be pinned"
+    CHK_OK=0
+fi
+
+# --- 1: the helper itself (link count + INODE match under the torrent root) --
+if grep -Fq 'TORRENTS=/data/torrents' <<<"$NORM_SEC"; then
+    pass "the normalizer pins the torrent root: TORRENTS=/data/torrents (fix 106)"
+else
+    fail "the normalizer does not pin TORRENTS=/data/torrents — a seeding file cannot be recognised (fix 106)"
+    CHK_OK=0
+fi
+if grep -Fq 'seed_shared() {' <<<"$NORM_SEC" \
+   && grep -Fq 'stat -c %h' <<<"$NORM_SEC" \
+   && grep -Fq 'find "$TORRENTS" -xdev -samefile "$1"' <<<"$NORM_SEC"; then
+    pass "seed_shared() counts the links (stat -c %h) and matches the INODE under the torrent root (-samefile) (fix 106)"
+else
+    fail "seed_shared() is missing, or it does not use stat -c %h + find \"\$TORRENTS\" -xdev -samefile (fix 106)"
+    CHK_OK=0
+fi
+
+# --- 2: the deferral happens BEFORE the plan (and before the remux) ---------
+SEED_CALL_LINE="$(grep -nF 'seed_shared "$f"' <<<"$NORM_SEC" | head -n1 | cut -d: -f1 || true)"
+PLAN_CALL_LINE="$(grep -nF 'P="$(plan "$f"' <<<"$NORM_SEC" | head -n1 | cut -d: -f1 || true)"
+if [ -n "${SEED_CALL_LINE:-}" ] && [ -n "${PLAN_CALL_LINE:-}" ] \
+   && [ "$SEED_CALL_LINE" -lt "$PLAN_CALL_LINE" ]; then
+    pass "the seeding check runs BEFORE the plan (line $SEED_CALL_LINE < $PLAN_CALL_LINE) — a shared file is never probed or remuxed (fix 106)"
+else
+    fail "the seeding check does not precede the plan (seed=$SEED_CALL_LINE plan=$PLAN_CALL_LINE) (fix 106)"
+    CHK_OK=0
+fi
+if grep -Fq 'continue' <<<"$(grep -A6 'seed_shared "$f"' <<<"$NORM_SEC" | head -n7)"; then
+    pass "the deferred file is skipped (continue) — no remux, no replace (fix 106)"
+else
+    fail "the deferred file is not skipped with continue (fix 106)"
+    CHK_OK=0
+fi
+
+# --- 3: the deferral is LOGGED once, with its own marker -------------------
+if grep -Fq 'skip(seeding): still hardlinked to a torrent copy' <<<"$NORM_SEC"; then
+    pass "the deferral is logged as 'skip(seeding): still hardlinked to a torrent copy' (fix 106)"
+else
+    fail "the 'skip(seeding): still hardlinked to a torrent copy' log line is missing (fix 106)"
+    CHK_OK=0
+fi
+
+# --- 4: a deferral must NEVER mark a file normalized -----------------------
+# The state file holds a plain signature on exactly TWO paths: the
+# "ok(already normalized)" path and the post-mv path. The deferral writes its
+# OWN 'seeding:<sig>' marker, so it can never be mistaken for "normalized".
+if grep -Fq 'printf '"'"'seeding:%s'"'"' "$sig" >"$STATE/$key"' <<<"$NORM_SEC"; then
+    pass "the deferral stores its own 'seeding:<sig>' marker, not a normalized signature (fix 106)"
+else
+    fail "the deferral does not store 'seeding:<sig>' in the state file (fix 106)"
+    CHK_OK=0
+fi
+NORM_PLAIN_WRITES="$(grep -cF 'printf '"'"'%s'"'"' "$sig" >"$STATE/$key"' "$APPLY" || true)"
+if [ "${NORM_PLAIN_WRITES:-0}" -eq 2 ]; then
+    pass "a plain (normalized) state signature is written on EXACTLY 2 paths — the ok(already normalized) path and the post-mv path (fix 106)"
+else
+    fail "the plain state write occurs ${NORM_PLAIN_WRITES:-0} time(s), expected exactly 2 — a deferral could mark a file normalized (fix 106)"
+    CHK_OK=0
+fi
+
+# --- 5: the offline suite pins the helper's real behaviour ------------------
+if [ -f "$SCRIPT_DIR/tests/test_norm_seed.py" ] \
+   && grep -Fq 'same-size copy' "$SCRIPT_DIR/tests/test_norm_seed.py" \
+   && grep -Fq -- '-samefile' "$SCRIPT_DIR/tests/test_norm_seed.py" \
+   && python3 "$SCRIPT_DIR/tests/test_norm_seed.py" >/dev/null 2>&1; then
+    pass "offline suite pins the deferral: hardlink under the torrent root defers, a same-size COPY and an outside link do not (fix 106)"
+else
+    fail "tests/test_norm_seed.py missing, gutted, or failing"
+    CHK_OK=0
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G45 complete: fix 106 present"
 
 # ======================================================================
 echo

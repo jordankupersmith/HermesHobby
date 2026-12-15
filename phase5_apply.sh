@@ -1458,6 +1458,10 @@ LOG=/var/log/media-normalize.log
 STATE=/var/lib/media-normalize
 LOCK=/run/media-normalize.lock
 ROOTS="/data/media/movies /data/media/tv"
+# fix 106 — the torrent root. Radarr/Sonarr import a finished torrent by
+# HARDLINKING /data/torrents/<...> to /data/media/<...>, so the library file and
+# the seeding copy are ONE inode with TWO directory entries.
+TORRENTS=/data/torrents
 STABLE=120          # a file must be untouched this long before we remux it
 FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe
 FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg
@@ -1643,6 +1647,10 @@ probe_cnt() {   # probe_cnt <file> <a|s|v> -> stream count
         -v error -select_streams "$2" -show_entries stream=index -of csv=p=0 "$1" 2>/dev/null \
         | grep -c .
 }
+seed_shared() {  # seed_shared <file> -> true when a torrent copy shares this inode
+    [ "$(stat -c %h "$1" 2>/dev/null || echo 1)" -gt 1 ] || return 1
+    [ -n "$(find "$TORRENTS" -xdev -samefile "$1" -print -quit 2>/dev/null)" ]
+}
 
 # decide: original-language audio + whether a re-encode is needed
 plan() {    # plan <file> [ext]
@@ -1732,6 +1740,21 @@ for root in $ROOTS; do
         key=$(printf '%s' "$f" | sha1sum | cut -d' ' -f1)
         sig=$(stat -c '%Y:%s' "$f" 2>/dev/null)
         [ "$(cat "$STATE/$key" 2>/dev/null)" = "$sig" ] && continue
+
+        # fix 106 - a seeding torrent is HARDLINKED to this library file. The
+        # atomic replace below gives the library path a NEW inode, so the seed
+        # copy keeps the old full-size extent and the title costs its size
+        # TWICE (36G of seeds duplicated 48G of media on 2026-12-15). Defer:
+        # log it ONCE per signature, never write the "normalized" state, and
+        # retry every sweep. When qBittorrent lets the torrent go, nlink drops
+        # to 1 and the file is normalized on the next sweep.
+        if seed_shared "$f"; then
+            if [ "$(cat "$STATE/$key" 2>/dev/null)" != "seeding:$sig" ]; then
+                log "skip(seeding): still hardlinked to a torrent copy: $f"
+                printf 'seeding:%s' "$sig" >"$STATE/$key"
+            fi
+            continue
+        fi
 
         P="$(plan "$f" "${f##*.}")"
         case "$P" in *PLAN_OK=1*) ;; *) log "skip(probe): $f"; continue ;; esac
@@ -1837,7 +1860,12 @@ for root in $ROOTS; do
            && [ -n "$d1" ] && [ -n "$d2" ] \
            && [ "$d2" -ge $((d1 - 5)) ] && [ "$d2" -le $((d1 + 5)) ]; then
             mv -f "$tmp" "$f" && chown 1001:1001 "$f" 2>/dev/null || true
-            printf '%s' "$(stat -c '%Y:%s' "$f" 2>/dev/null)" >"$STATE/$key"
+            # the library path now has a NEW inode, so the state signature is
+            # recomputed from the file itself (fix 106 — the plain state write
+            # is the SAME one the "already normalized" path uses, and only
+            # those two paths may ever write a plain signature).
+            sig=$(stat -c '%Y:%s' "$f" 2>/dev/null)
+            printf '%s' "$sig" >"$STATE/$key"
             log "done: $f (audio:$a2 subs:$s2 video:$v2 dur:${d1}s->${d2}s)"
         else
             rm -f "$tmp"
@@ -3283,7 +3311,7 @@ Wants=network-online.target
 # network-online.target, so it failed 8 times. Restart=on-failure already
 # recovers, but the default start limit can stop it permanently on a slower
 # lease; the retry loop is deliberately not rate-limited (diag still fails on
-# `caddy.service active` / the 8443 listener if it never binds).
+# 'caddy.service active' / the 8443 listener if it never binds).
 StartLimitIntervalSec=0
 
 [Service]
