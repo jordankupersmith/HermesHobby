@@ -1,7 +1,8 @@
 # CI — offline test suites only.
 #
-# Everything here is stdlib-only, needs no secrets, no root, no VM, no network:
-# all tests/test_*.py and all five phase*_guardrail_test.sh are
+# Everything here needs no secrets, no root, no VM and no network. PyYAML is
+# the one pip dependency, installed below for phase5's strict YAML path:
+# all tests/test_*.py and all six phase*_guardrail_test.sh are
 # non-privileged, standalone and offline (phase7's G16 started passing once
 # fix H2 landed in phase7_diag.sh). The live-VM checks are the V-checks inside
 # phase*_apply.sh and phase*_diag.sh, which run as root on the host only.
@@ -20,6 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+
+      - name: Install PyYAML (phase5 guardrail strict YAML path)
+        run: python -m pip install --quiet pyyaml
 
       # Three suites (test_jf.py, test_bz.py, test_rd.py) used to hardcode the
       # maintainer's canonical checkout path (M2 batch B2: they now derive the
@@ -55,3 +59,10 @@ jobs:
           # are NOT weakened by the flag.
           echo "== phase8_guardrail_test.sh =="
           PHASE8_ALLOW_PRE_REWRITE=1 bash phase8_guardrail_test.sh
+
+      - name: Offline (non-root) guardrail tests, no-PyYAML fallback
+        run: |
+          mkdir -p /tmp/opencode/noyaml
+          printf '#!/bin/sh\nexec %s -S "$@"\n' "$(command -v python3)" > /tmp/opencode/noyaml/python3
+          chmod +x /tmp/opencode/noyaml/python3
+          PATH=/tmp/opencode/noyaml:$PATH bash phase5_guardrail_test.sh
