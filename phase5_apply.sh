@@ -1148,6 +1148,15 @@ case "$AIRVPN_PORT" in
 esac
 [ "$AIRVPN_PORT" -ge 1 ] && [ "$AIRVPN_PORT" -le 65535 ] \
     || { echo "VM_SETUP_FAIL: AIRVPN_PORT out of range" >&2; exit 1; }
+# fix 103 — VM_IP is NOT in media-vm's environment: this heredoc is literal
+# (<<'VMEOF'), so every ${VM_IP} below expanded to the EMPTY string at run
+# time (media-rename pointed at http://:7878, media-research.env got the same
+# empty host). /opt/media-stack/.env is the in-VM record of the address;
+# read it once, fail closed if it is missing or empty.
+VM_ENV=/opt/media-stack/.env
+[ -r "$VM_ENV" ] || { echo "VM_SETUP_FAIL: $VM_ENV missing (VM_IP unknown)" >&2; exit 1; }
+VM_IP="$(sed -n 's/^VM_IP=//p' "$VM_ENV" | head -n1)"
+[ -n "$VM_IP" ] || { echo "VM_SETUP_FAIL: VM_IP empty in $VM_ENV" >&2; exit 1; }
 # ---- A. /data: resolve the media LV by its stable virtio serial (fix 6 —
 # NEVER the volatile /dev/vdb name), then format ext4 ONLY when the disk is
 # provably signature-free (blkid -p AND wipefs -n; fail-closed otherwise) ----
@@ -1910,6 +1919,8 @@ MEDIA_RESEARCH_STATE=/var/lib/media-research/state.json
 MEDRESEOF
 chown root:root /etc/media-research.env
 chmod 600 /etc/media-research.env
+grep -Eq '^RADARR_URL=http://([0-9]{1,3}\.){3}[0-9]{1,3}:7878$' /etc/media-research.env \
+    || { echo "VM_SETUP_FAIL: media-research.env RADARR_URL is not http://<ip>:7878" >&2; exit 1; }
 
 cat >/usr/local/sbin/media-research <<'MEDRESEOF'
 #!/usr/bin/env python3
@@ -2225,6 +2236,59 @@ def api_status(resp):
     if "_error" in resp:
         return resp["_error"]
     return resp.get("_status")
+
+
+# ---------- Radarr file-record preflight (fix 104) --------------------------
+def radarr_file_ok(m):
+    # Radarr's file record must agree with the disk before we rename anything:
+    # a stale record makes the post-rename sync fail and the rollback clear it.
+    mf = m.get("movieFile") or {}
+    p = mf.get("path") or ""
+    rel = mf.get("relativePath") or ""
+    folder = m.get("path") or ""
+    return bool(m.get("hasFile")) and bool(p) and os.path.isfile(p) \
+        and os.path.dirname(p) == folder and rel == os.path.basename(p)
+
+
+def radarr_reconcile_candidate(m):
+    # A rescan is a Radarr-side WRITE, so it is only worth doing when the disk
+    # holds something Radarr should re-discover:
+    #   - the movie folder exists and still holds at least one file, and
+    #   - the movie is monitored (an unmonitored film with no file record was
+    #     removed on purpose; it must never be resurrected).
+    # A folder that is gone entirely cannot be recovered by a scan: that case
+    # falls through to the normal "nothing to rename" skip.
+    folder = m.get("path") or ""
+    if not folder or not os.path.isdir(folder):
+        return False
+    if not m.get("monitored", True):
+        return False
+    try:
+        for name in os.listdir(folder):
+            if os.path.isfile(os.path.join(folder, name)):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def reconcile_radarr_file(mid):
+    # RescanMovie and wait for it, then return the refreshed movie (or None).
+    # Only ever called in --apply mode: this is a write (a disk scan).
+    resp = api("POST", "/api/v3/command", {"name": "RescanMovie", "movieId": mid})
+    if not api_ok(resp) or resp.get("id") is None:
+        return None
+    cid = resp["id"]
+    for _ in range(60):                       # up to 120 s
+        time.sleep(2)
+        r = api("GET", "/api/v3/command/%d" % cid)
+        if not api_ok(r):
+            return None
+        if (r.get("status") or "").lower() in ("completed", "failed", "cancelled", "aborted"):
+            break
+    else:
+        return None
+    return api("GET", "/api/v3/movie/%d" % mid)
 
 
 # ---------- PascalCase transform --------------------------------------------
@@ -2709,9 +2773,24 @@ def main():
 
     renamed = skipped = failed = 0
     for m in movies:
-        if not m.get("hasFile"):
-            continue
         if args.movie is not None and m.get("id") != args.movie:
+            continue
+        # fix 104 — reconcile Radarr's file record BEFORE touching the disk.
+        # A stale/cleared record makes the post-rename sync fail and the
+        # rollback clear the file (hasFile=false) until an operator rescans.
+        if args.apply and not radarr_file_ok(m):
+            mid = m.get("id")
+            if radarr_reconcile_candidate(m):
+                m2 = reconcile_radarr_file(mid)
+                if not isinstance(m2, dict) or not radarr_file_ok(m2):
+                    log("media-rename at=%s action=skip id=%d reason=radarr-no-file radarr=rescan" % (
+                        ts(), mid))
+                    skipped += 1
+                    continue
+                log("media-rename at=%s action=reconcile id=%d radarr=rescanned" % (ts(), mid))
+                m = m2
+                movies = [m if x.get("id") == mid else x for x in movies]
+        if not m.get("hasFile"):
             continue
         p = plan_movie(m, movies)
         if p is None:
@@ -2751,8 +2830,9 @@ MEDRENAMEEOF
 # quoted on purpose (python line continuations), so substitute the value into
 # the installed script here and fail closed if any token survived.
 sed -i "s/__SITE_VM_IP__/${VM_IP}/g" /usr/local/sbin/media-rename
-if grep -q '__SITE_VM_IP__' /usr/local/sbin/media-rename; then
-    echo "FATAL: VM IP substitution failed — placeholder token left in media-rename" >&2
+if grep -q '__SITE_VM_IP__' /usr/local/sbin/media-rename \
+   || ! grep -Eq '^RADARR_URL = .*"http://([0-9]{1,3}\.){3}[0-9]{1,3}:7878"' /usr/local/sbin/media-rename; then
+    echo "FATAL: VM IP substitution failed (placeholder left or empty host) in media-rename" >&2
     exit 1
 fi
 chown root:root /usr/local/sbin/media-rename
@@ -2820,6 +2900,10 @@ CFG=/data/config/jellyfin
 CACHE=/data/config/jellyfin-cache
 MIG=jellyfin-migrate
 BK=""
+# fix 105 (bug 1) — the compose file the VM actually deploys. phase5_compose.yaml
+# is pushed verbatim to /opt/media-stack/docker-compose.yml, so this is the
+# authority on WHICH image jellyfin is pinned to.
+COMPOSE_FILE=/opt/media-stack/docker-compose.yml
 
 fail() {
     echo "JF_UPGRADE_FAIL: $*" >&2
@@ -2831,10 +2915,39 @@ fail() {
 }
 ok() { echo "JF_UPGRADE_OK: $*"; }
 
+# fix 105 (bug 1) — "already on the target" is decided by IDENTITY, not by a tag
+# string. phase5_compose.yaml pins jellyfin BY DIGEST
+# (jellyfin/jellyfin@sha256:fea863d0...), so "${cur_img##*:}" is the digest hex
+# and NEVER equals "12.4": the old tag comparison could never match, so EVERY
+# apply stopped a healthy Jellyfin and re-ran the irreversible 12.0 migration
+# (and then waited out the 300 s readiness timeout that never succeeded —
+# bug 2). Read the image reference the compose file pins and compare THAT.
+# The compose file is the authority: it is pushed verbatim by phase5_apply.sh.
+jf_compose_image() {
+    [ -r "$COMPOSE_FILE" ] || return 1
+    awk '
+        function indent(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+        /^[[:space:]]*jellyfin:[[:space:]]*$/ { svc = 1; base = indent($0); next }
+        svc && /^[^[:space:]]/ { svc = 0 }
+        svc && indent($0) == base && /:/ { svc = 0 }
+        svc && /^[[:space:]]+image:[[:space:]]*/ { print; exit }
+    ' "$COMPOSE_FILE" 2>/dev/null \
+    | sed 's/^[[:space:]]*image:[[:space:]]*//; s/[[:space:]]*#.*$//; s/^"//; s/"$//; s/[[:space:]]*$//'
+}
+
+jf_compose_image="$(jf_compose_image 2>/dev/null || true)"
+
 cur_img="$(docker inspect -f '{{.Config.Image}}' jellyfin 2>/dev/null || true)"
 cur_ver="${cur_img##*:}"
 case "$cur_ver" in ""|latest|*'{{'*) cur_ver="" ;; esac
 
+# identity first: the running container's image reference vs the pinned one
+if [ -n "$jf_compose_image" ] && [ "$cur_img" = "$jf_compose_image" ]; then
+    ok "jellyfin already runs the pinned image $jf_compose_image — no migration needed"
+    exit 0
+fi
+# tag comparison kept as the fallback (only usable when the compose reference
+# could not be read, e.g. an older compose that pins by tag)
 if [ "$cur_ver" = "$JF_WANT" ]; then
     ok "jellyfin already on $JF_WANT — no migration needed"
     exit 0
@@ -2853,8 +2966,17 @@ need_kb="$(du -sk "$CFG" 2>/dev/null | awk '{print $1}')"
 need_kb="${need_kb:-0}"
 free_kb="$(df -Pk /data | awk 'NR==2 {print $4}')"
 free_kb="${free_kb:-0}"
-if [ "$free_kb" -le $(( need_kb * 3 / 2 )) ]; then
-    fail "not enough free space for the pre-upgrade backup: need ~$(( need_kb * 3 / 2 )) KiB, have ${free_kb} KiB on /data"
+# fix 105 (bug 3) — jellyfin 12.4 REFUSES TO START when /config/data has less
+# than 2 GiB free ("The path /config/data has insufficient free space for the
+# application. Required: 2GiB"). On 2026-12-15 a full /data made the container
+# stop and restart-loop (exit 139) — the old preflight only reserved the
+# BACKUP space, so the upgrade happily stopped a healthy server it could not
+# restart. The floor is therefore 2 GiB of RUNNING space PLUS the backup space,
+# and it is checked BEFORE the tarball and BEFORE jellyfin is stopped.
+JF_START_MIN_KB=$(( 2 * 1024 * 1024 ))
+min_kb=$(( 2 * 1024 * 1024 + need_kb * 3 / 2 ))
+if [ "$free_kb" -le $(( need_kb * 3 / 2 )) ] || [ "$free_kb" -le "$min_kb" ]; then
+    fail "not enough free space on /data for the jellyfin upgrade: need ${JF_START_MIN_KB} KiB (2 GiB jellyfin startup floor) + $(( need_kb * 3 / 2 )) KiB (pre-upgrade backup) = ${min_kb} KiB, have ${free_kb} KiB"
 fi
 BK="/data/config/jellyfin-backup-$(date -u +%Y%m%dT%H%M%SZ)-pre-${cur_ver:-unknown}.tar.gz"
 ( umask 077; tar -czf "$BK" -C /data/config jellyfin ) \
@@ -2866,7 +2988,7 @@ docker rm -f "$MIG" >/dev/null 2>&1 || true
 docker stop jellyfin >/dev/null 2>&1 || true
 
 migrate() {
-    local tag="$1" i
+    local tag="$1" i running=""
     echo "JF_UPGRADE_STEP: jellyfin/jellyfin:$tag"
     docker pull "jellyfin/jellyfin:$tag" >/dev/null 2>&1 \
         || fail "could not pull jellyfin/jellyfin:$tag"
@@ -2879,17 +3001,27 @@ migrate() {
     # readiness = the DB migration is behind us. Accept the startup banner OR
     # the Kestrel bind (both are logged after the schema migration; the task
     # NAMES are localized in this deployment, but core log lines are English).
+    # fix 105 (bug 2) — `grep -q` exits at the FIRST match, docker logs takes
+    # SIGPIPE (141) and `set -o pipefail` turned a MATCH into a FAILURE: the
+    # wait could never succeed and every step burned the full 300 s. grep -E
+    # WITHOUT -q reads the whole stream, so the pipeline status is the match
+    # and not the broken pipe (pipefail stays ON).
     for i in $(seq 1 150); do
-        docker logs "$MIG" 2>&1 | grep -qE 'Startup complete|Kestrel is listening' && break
-        if ! docker ps --format '{{.Names}}' | grep -qx "$MIG"; then
+        if docker logs "$MIG" 2>&1 | grep -E 'Startup complete|Kestrel is listening' >/dev/null; then
+            break
+        fi
+        running="$(docker ps --format '{{.Names}}' | grep -x "$MIG" || true)"
+        if [ -z "$running" ]; then
             docker logs "$MIG" 2>&1 | tail -20 >&2
             docker rm -f "$MIG" >/dev/null 2>&1 || true
             fail "one-shot $tag exited before startup (log tail above)"
         fi
         sleep 2
     done
-    docker logs "$MIG" 2>&1 | grep -qE 'Startup complete|Kestrel is listening' \
-        || { docker rm -f "$MIG" >/dev/null 2>&1 || true; fail "one-shot $tag never reached startup in 300 s"; }
+    if ! docker logs "$MIG" 2>&1 | grep -E 'Startup complete|Kestrel is listening' >/dev/null; then
+        docker rm -f "$MIG" >/dev/null 2>&1 || true
+        fail "one-shot $tag never reached startup in 300 s"
+    fi
     docker stop "$MIG" >/dev/null 2>&1 || true
     docker rm -f "$MIG" >/dev/null 2>&1 || true
 }

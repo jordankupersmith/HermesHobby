@@ -219,9 +219,9 @@ else
     else
         pass "qbittorrent declares no ports of its own (fallback path)"
     fi
-    GREPVP="$(grep -A3 '^  gluetun:' "$CFG" | grep -Fq 'profiles: ["vpn"]' && echo 1)"
-    [ "$GREPVP" = "1" ] || { fail "gluetun not tag-shadowed into the vpn profile (fallback path)"; CHK_OK=0; }
-    grep -A2 '^  qbittorrent:' "$CFG" | grep -q 'profiles: ["vpn"]' || { fail "qbittorrent not profile-gated (fallback path)"; CHK_OK=0; }
+    svc_block() { awk -v h="  $1:" '$0==h{f=1;next} f&&/^[^ ]/{exit} f&&/^  [^ ]/{exit} f' "$CFG"; }
+    svc_block gluetun | grep -Fq 'profiles: ["vpn"]' || { fail "gluetun not tag-shadowed into the vpn profile (fallback path)"; CHK_OK=0; }
+    svc_block qbittorrent | grep -Fq 'profiles: ["vpn"]' || { fail "qbittorrent not profile-gated (fallback path)"; CHK_OK=0; }
     grep -Fq 'NET_ADMIN' "$CFG" || { fail "gluetun cap_add NET_ADMIN missing (fallback path)"; CHK_OK=0; }
     grep -Fq '/dev/net/tun' "$CFG" || { fail "gluetun /dev/net/tun missing (fallback path)"; CHK_OK=0; }
     grep -Fq 'FIREWALL_OUTBOUND_SUBNETS=192.168.122.0/24' "$CFG" || { fail "FIREWALL_OUTBOUND_SUBNETS wrong (fallback path)"; CHK_OK=0; }
@@ -252,6 +252,8 @@ try:
                     ("0.0.0.0:", "*:", "[::]")) or re.match(r"\d+\.\d+\.\d+\.\d+:", sp):
                 bad.append(f"{name}: {sp}")
     print("BAD:" + "|".join(bad) + f";TOTAL={total}")
+except ImportError:
+    sys.exit(1)
 except Exception as e:
     print("ERR:" + str(e))
 PYEOF
@@ -318,6 +320,8 @@ try:
     chk("/data/config/prowlarr:/config" in vols("prowlarr"))
     chk("/data/config/gluetun:/gluetun" in vols("gluetun"))
     print(ok)
+except ImportError:
+    sys.exit(1)
 except Exception as e:
     print("ERR:" + str(e))
 PYEOF
@@ -353,6 +357,8 @@ try:
             if any(s in kl for s in ("key", "secret", "token", "password")):
                 bad.append(f"{name}.{k}")
     print("BAD:" + ",".join(bad) if bad else "OK")
+except ImportError:
+    sys.exit(1)
 except Exception as e:
     print("ERR:" + str(e))
 PYEOF
@@ -2858,6 +2864,66 @@ else
     fail "/etc/media-research.env body is not exactly RADARR_URL + state path (key must not be written there)"
     CHK_OK=0
 fi
+# 5b. fix 103 (2026-12-14) — the in-VM provisioning script is a LITERAL heredoc
+#     (<<'VMEOF') that runs as root INSIDE media-vm, where VM_IP is NOT in the
+#     environment: every ${VM_IP} inside it expanded to the EMPTY string, so
+#     the installed media-rename got RADARR_URL="http://:7878" and
+#     /etc/media-research.env got RADARR_URL=http://:7878 — both silently
+#     broken. The in-VM record of the address is /opt/media-stack/.env (written
+#     by the apply just before this script runs): read it once, fail closed,
+#     and PIN THE ORDER — the definition must come BEFORE both consumers.
+VM_SETUP="$(sed -n "/vm_setup.sh\" <<'VMEOF'/,/^VMEOF\$/p" "$APPLY")"
+VM_SETUP_CODE="$(grep -v '^[[:space:]]*#' <<<"$VM_SETUP")"
+VM_IP_DEF="VM_IP=\"\$(sed -n 's/^VM_IP=//p' \"\$VM_ENV\" | head -n1)\""
+VM_ENV_RE="^RADARR_URL=http://([0-9]{1,3}\\.){3}[0-9]{1,3}:7878\$' /etc/media-research.env"
+VM_MR_RE="^RADARR_URL = .*\"http://([0-9]{1,3}\\.){3}[0-9]{1,3}:7878\"' /usr/local/sbin/media-rename"
+if [ -n "$VM_SETUP" ] && grep -Fqx 'VM_ENV=/opt/media-stack/.env' <<<"$VM_SETUP_CODE"; then
+    pass "vm_setup reads the in-VM address record /opt/media-stack/.env (fix 103)"
+else
+    fail "vm_setup does not read /opt/media-stack/.env — VM_IP would be empty inside media-vm (fix 103)"
+    CHK_OK=0
+fi
+if grep -Fq '[ -r "$VM_ENV" ]' <<<"$VM_SETUP_CODE"; then
+    pass "vm_setup fails closed when the .env address record is unreadable (fix 103)"
+else
+    fail "vm_setup has no fail-closed readability check for the .env record (fix 103)"
+    CHK_OK=0
+fi
+if grep -Fq "$VM_IP_DEF" <<<"$VM_SETUP_CODE"; then
+    pass "vm_setup defines VM_IP from the .env record (sed -n 's/^VM_IP=//p') (fix 103)"
+else
+    fail "vm_setup does not define VM_IP from the .env record (fix 103)"
+    CHK_OK=0
+fi
+if grep -Fq '[ -n "$VM_IP" ]' <<<"$VM_SETUP_CODE"; then
+    pass "vm_setup fails closed when VM_IP is empty (fix 103)"
+else
+    fail "vm_setup has no fail-closed empty-VM_IP check (fix 103)"
+    CHK_OK=0
+fi
+VMS_DEF_LINE="$(grep -nF "$VM_IP_DEF" <<<"$VM_SETUP_CODE" | head -n1 | cut -d: -f1)"
+VMS_ENV_LINE="$(grep -nF 'RADARR_URL=http://${VM_IP}:7878' <<<"$VM_SETUP_CODE" | head -n1 | cut -d: -f1)"
+VMS_SED_LINE="$(grep -nF 'sed -i "s/__SITE_VM_IP__/${VM_IP}/g" /usr/local/sbin/media-rename' <<<"$VM_SETUP_CODE" | head -n1 | cut -d: -f1)"
+if [ -n "$VMS_DEF_LINE" ] && [ -n "$VMS_ENV_LINE" ] && [ -n "$VMS_SED_LINE" ] \
+   && [ "$VMS_DEF_LINE" -lt "$VMS_ENV_LINE" ] && [ "$VMS_DEF_LINE" -lt "$VMS_SED_LINE" ]; then
+    pass "vm_setup defines VM_IP BEFORE both consumers (media-research.env + media-rename sed) (fix 103)"
+else
+    fail "VM_IP is not defined before both consumers in vm_setup (def=$VMS_DEF_LINE env=$VMS_ENV_LINE sed=$VMS_SED_LINE)"
+    CHK_OK=0
+fi
+if grep -Fq "$VM_ENV_RE" <<<"$VM_SETUP_CODE"; then
+    pass "vm_setup validates /etc/media-research.env RADARR_URL=http://<ip>:7878 and fails closed (fix 103)"
+else
+    fail "vm_setup does not validate the media-research.env RADARR_URL host (fix 103)"
+    CHK_OK=0
+fi
+if grep -Fq "$VM_MR_RE" <<<"$VM_SETUP_CODE" \
+   && grep -Fq "grep -q '__SITE_VM_IP__' /usr/local/sbin/media-rename" <<<"$VM_SETUP_CODE"; then
+    pass "vm_setup validates the media-rename RADARR_URL host AND the leftover placeholder (fix 103)"
+else
+    fail "vm_setup media-rename post-substitution check missing or weakened (fix 103)"
+    CHK_OK=0
+fi
 # 6. the phase5 diag S11 sub-check and the phase7 S1 unit list
 if [ -f "$DIAG" ]; then
     grep -Fq 'systemctl is-active media-research.timer' "$DIAG" \
@@ -2881,7 +2947,7 @@ else
     fail "phase7_diag.sh S1 VM_UNITS does not list media-research.timer"
     CHK_OK=0
 fi
-[ "$CHK_OK" -eq 1 ] && pass "G40 complete: fix 93 media-research timer, filter, command and key hygiene pinned"
+[ "$CHK_OK" -eq 1 ] && pass "G40 complete: fix 93 media-research timer, filter, command and key hygiene pinned; fix 103 VM_IP resolution pinned"
 
 # ======================================================================
 section "G41 — 2026-12-04 D2b media-rename (in-VM PascalCase renamer: no-space paths, Radarr sync, shared lock, rollback)"
@@ -2998,7 +3064,7 @@ else
     fail "phase7_diag.sh S1 VM_UNITS does not list media-rename.timer"
     CHK_OK=0
 fi
-# 9. the offline suite pins the renamer's behaviour (102 checks, fake Radarr)
+# 9. the offline suite pins the renamer's behaviour (134 checks, fake Radarr)
 if [ -f "$SCRIPT_DIR/tests/test_media_rename.py" ] \
    && python3 "$SCRIPT_DIR/tests/test_media_rename.py" >/dev/null 2>&1; then
     pass "offline suite tests/test_media_rename.py passes (PascalCase, Radarr sync, rollback, no space)"
@@ -3006,7 +3072,56 @@ else
     fail "tests/test_media_rename.py missing, gutted, or failing"
     CHK_OK=0
 fi
-[ "$CHK_OK" -eq 1 ] && pass "G41 complete: media-rename install, shared lock, no-space refusal, Radarr sync, rollback and diag pinned"
+# 10. fix 104 — the pre-flight Radarr reconcile runs BEFORE the disk is touched
+MN_MAIN="$(fn_body main)"
+RFO="$(fn_body radarr_file_ok)"
+RCF="$(fn_body reconcile_radarr_file)"
+L_RECON="$(grep -n 'if args.apply and not radarr_file_ok(m):' <<<"$MN_MAIN" | head -n1 | cut -d: -f1)"
+L_PLAN="$(grep -n 'p = plan_movie(m, movies)' <<<"$MN_MAIN" | head -n1 | cut -d: -f1)"
+L_PROC="$(grep -n 'process(p, args.apply)' <<<"$MN_MAIN" | head -n1 | cut -d: -f1)"
+L_SKIPLOG="$(grep -n 'reason=radarr-no-file radarr=rescan' <<<"$MN_MAIN" | head -n1 | cut -d: -f1)"
+L_CONT="$(awk -v s="${L_SKIPLOG:-0}" 'NR>s && /^[[:space:]]*continue[[:space:]]*$/ {print NR; exit}' <<<"$MN_MAIN")"
+if grep -Fq 'def radarr_file_ok(m):' <<<"$MN_CODE" \
+   && grep -Fq 'def reconcile_radarr_file(mid):' <<<"$MN_CODE" \
+   && [ -n "$L_RECON" ] && [ -n "$L_PLAN" ] && [ -n "$L_PROC" ] \
+   && [ "$L_RECON" -lt "$L_PLAN" ] && [ "$L_RECON" -lt "$L_PROC" ]; then
+    pass "fix 104: radarr_file_ok/reconcile_radarr_file exist and the apply-mode call site is in main() before plan_movie()/process()"
+else
+    fail "fix 104: the pre-flight reconcile is missing or does not run before plan_movie()/process()"
+    CHK_OK=0
+fi
+if grep -Fq 'os.path.isfile(p)' <<<"$RFO" \
+   && grep -Fq 'os.path.dirname(p) == folder' <<<"$RFO" \
+   && grep -Fq 'rel == os.path.basename(p)' <<<"$RFO" \
+   && grep -Fq 'bool(m.get("hasFile"))' <<<"$RFO"; then
+    pass "fix 104: radarr_file_ok requires hasFile, a real file on disk, the right folder and a matching relativePath"
+else
+    fail "fix 104: radarr_file_ok is missing or weakened"
+    CHK_OK=0
+fi
+if grep -Fq 'api("POST", "/api/v3/command", {"name": "RescanMovie", "movieId": mid})' <<<"$RCF" \
+   && grep -Fq 'api("GET", "/api/v3/command/%d" % cid)' <<<"$RCF" \
+   && grep -Fq 'api("GET", "/api/v3/movie/%d" % mid)' <<<"$RCF"; then
+    pass "fix 104: reconcile_radarr_file posts RescanMovie, polls the command and re-reads the movie"
+else
+    fail "fix 104: reconcile_radarr_file does not post/poll/re-read as pinned"
+    CHK_OK=0
+fi
+if grep -Fq 'if args.apply and not radarr_file_ok(m):' <<<"$MN_MAIN" \
+   && grep -Fq 'm2 = reconcile_radarr_file(mid)' <<<"$MN_MAIN" \
+   && [ "$(grep -c 'reconcile_radarr_file(mid)' <<<"$MN_CODE")" -eq 2 ]; then
+    pass "fix 104: reconcile_radarr_file is only reached from the args.apply-guarded pre-flight in main()"
+else
+    fail "fix 104: reconcile_radarr_file is reachable outside the apply-mode guard"
+    CHK_OK=0
+fi
+if [ -n "$L_SKIPLOG" ] && [ -n "$L_CONT" ] && [ "$L_CONT" -lt "$L_PROC" ]; then
+    pass "fix 104: a failed reconcile skips with reason=radarr-no-file radarr=rescan BEFORE any disk work"
+else
+    fail "fix 104: the failed-reconcile skip (reason=radarr-no-file radarr=rescan) is missing or comes after process()"
+    CHK_OK=0
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G41 complete: media-rename install, shared lock, no-space refusal, Radarr sync, rollback, diag and the fix 104 pre-flight reconcile pinned"
 
 # ======================================================================
 section "G42 — 2026-12-04 fix H2 (diag OUTDIR: private, 0700, self-cleaning)"
@@ -3113,6 +3228,102 @@ if [ -f "$DIAG" ]; then
     fi
 fi
 [ "$CHK_OK" -eq 1 ] && pass "G43 complete: fix M3 present"
+
+# ======================================================================
+section "G44 — 2026-12-15 fix 105 (the Jellyfin upgrade script: identity check, pipefail-safe readiness, 2 GiB preflight)"
+# Why (2026-12-15): EVERY phase5_apply.sh run spent the full 300 s in the
+# jellyfin upgrade step and then re-ran the irreversible 12.0 migration on an
+# already-migrated, perfectly healthy server. Three real bugs, all inside the
+# QUOTED heredoc that becomes p5_jf_upgrade.sh inside media-vm:
+#   bug 1 — "already on the target" compared a TAG, but compose pins the image
+#           BY DIGEST, so "${cur_img##*:}" is the digest hex and the comparison
+#           could NEVER match;
+#   bug 2 — the readiness wait piped `docker logs` into `grep -q`: grep exits
+#           at the first match, docker logs takes SIGPIPE (141) and
+#           `set -o pipefail` turned a MATCH into a FAILURE;
+#   bug 3 — the space preflight reserved only the BACKUP space, while jellyfin
+#           12.4 refuses to start with < 2 GiB free (full /data => the
+#           container stopped and restart-looped with exit 139).
+# These assertions read the heredoc BODY (comments stripped) and pin the three
+# fixes, including the ORDER that matters (identity before tag, free space
+# before the tarball and before the container is stopped).
+CHK_OK=1
+
+JF_HEREDOC="$(sed -n "/vm_jf_upgrade.sh\" <<'JFUPEOF'/,/^JFUPEOF\$/p" "$APPLY")"
+JF_CODE="$(grep -v '^[[:space:]]*#' <<<"$JF_HEREDOC")"
+if [ -z "$JF_HEREDOC" ]; then
+    fail "G44 the jellyfin upgrade heredoc (JFUPEOF) is missing from phase5_apply.sh — fix 105 cannot be pinned"
+    CHK_OK=0
+fi
+
+# --- bug 1: "already on target" is decided by IDENTITY, not by a tag string --
+if grep -Fq 'COMPOSE_FILE=/opt/media-stack/docker-compose.yml' <<<"$JF_CODE"; then
+    pass "jf upgrade reads the deployed compose file /opt/media-stack/docker-compose.yml (fix 105)"
+else
+    fail "jf upgrade does not read /opt/media-stack/docker-compose.yml — the pinned image stays unknown (fix 105)"
+    CHK_OK=0
+fi
+if grep -Fq '/^[[:space:]]*jellyfin:[[:space:]]*$/' <<<"$JF_CODE" \
+   && grep -Fq 'awk' <<<"$JF_CODE"; then
+    pass "jf upgrade extracts the jellyfin image out of the compose file with awk (fix 105)"
+else
+    fail "jf upgrade has no awk extraction of the jellyfin service image (fix 105)"
+    CHK_OK=0
+fi
+if grep -Fq '[ "$cur_img" = "$jf_compose_image" ]' <<<"$JF_CODE"; then
+    pass "jf upgrade compares the RUNNING image reference with the pinned one (fix 105)"
+else
+    fail "jf upgrade never compares the running image reference with the compose pin (fix 105)"
+    CHK_OK=0
+fi
+JF_ID_LINE="$(grep -nF '[ "$cur_img" = "$jf_compose_image" ]' <<<"$JF_CODE" | head -n1 | cut -d: -f1)"
+JF_TAG_LINE="$(grep -nF '[ "$cur_ver" = "$JF_WANT" ]' <<<"$JF_CODE" | head -n1 | cut -d: -f1)"
+if [ -n "$JF_ID_LINE" ] && [ -n "$JF_TAG_LINE" ] && [ "$JF_ID_LINE" -lt "$JF_TAG_LINE" ]; then
+    pass "the compose-image identity check PRECEDES the tag fallback (line $JF_ID_LINE < $JF_TAG_LINE) (fix 105)"
+else
+    fail "the compose-image identity check does not precede the tag fallback (${JF_ID_LINE:-none} vs ${JF_TAG_LINE:-none}) (fix 105)"
+    CHK_OK=0
+fi
+
+# --- bug 2: the readiness wait must survive `set -o pipefail` ----------------
+if grep -Fq 'grep -q' <<<"$JF_CODE"; then
+    fail "jf upgrade still uses grep -q on a docker logs pipe — pipefail turns a MATCH into a failure (fix 105)"
+    CHK_OK=0
+else
+    pass "jf upgrade has no grep -q on the docker logs pipe (pipefail-safe) (fix 105)"
+fi
+if [ "$(grep -cF "grep -E 'Startup complete|Kestrel is listening' >/dev/null" <<<"$JF_CODE")" -ge 2 ]; then
+    pass "both readiness checks use grep -E without -q (the whole log stream is read) (fix 105)"
+else
+    fail "the readiness checks are not the pipefail-safe grep -E form (fix 105)"
+    CHK_OK=0
+fi
+if grep -Fq 'set -uo pipefail' <<<"$JF_CODE"; then
+    pass "the jf upgrade script keeps 'set -uo pipefail' (the fix is not a pipefail opt-out) (fix 105)"
+else
+    fail "the jf upgrade script dropped 'set -uo pipefail' (fix 105)"
+    CHK_OK=0
+fi
+
+# --- bug 3: the 2 GiB jellyfin startup floor, BEFORE the tar and the stop ----
+if grep -Fq 'min_kb=$(( 2 * 1024 * 1024 + need_kb * 3 / 2 ))' <<<"$JF_CODE" \
+   && grep -Fq '2 GiB jellyfin startup floor' <<<"$JF_CODE"; then
+    pass "the free-space preflight requires the 2 GiB jellyfin startup floor PLUS the backup space (fix 105)"
+else
+    fail "the free-space preflight does not require jellyfin's 2 GiB startup floor (fix 105)"
+    CHK_OK=0
+fi
+JF_MIN_LINE="$(grep -nF 'min_kb=$(( 2 * 1024 * 1024 + need_kb * 3 / 2 ))' <<<"$JF_CODE" | head -n1 | cut -d: -f1)"
+JF_TAR_LINE="$(grep -nF 'tar -czf "$BK" -C /data/config jellyfin' <<<"$JF_CODE" | head -n1 | cut -d: -f1)"
+JF_STOP_LINE="$(grep -nF 'docker stop jellyfin' <<<"$JF_CODE" | head -n1 | cut -d: -f1)"
+if [ -n "$JF_MIN_LINE" ] && [ -n "$JF_TAR_LINE" ] && [ -n "$JF_STOP_LINE" ] \
+   && [ "$JF_MIN_LINE" -lt "$JF_TAR_LINE" ] && [ "$JF_MIN_LINE" -lt "$JF_STOP_LINE" ]; then
+    pass "the 2 GiB preflight runs BEFORE the tarball and BEFORE docker stop jellyfin (line $JF_MIN_LINE) (fix 105)"
+else
+    fail "the 2 GiB preflight does not precede the tar/stop (min=$JF_MIN_LINE tar=$JF_TAR_LINE stop=$JF_STOP_LINE) (fix 105)"
+    CHK_OK=0
+fi
+[ "$CHK_OK" -eq 1 ] && pass "G44 complete: fix 105 present (identity check, pipefail-safe readiness, 2 GiB preflight)"
 
 # ======================================================================
 echo

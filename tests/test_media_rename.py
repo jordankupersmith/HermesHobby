@@ -168,7 +168,14 @@ class FakeRadarr(BaseHTTPRequestHandler):
                 return self._reply(200, srv.movies[int(mm.group(1))])
             mc = COMMAND_RE.match(p)
             if mc and int(mc.group(1)) in srv.commands:
-                return self._reply(200, srv.commands[int(mc.group(1))])
+                cid = int(mc.group(1))
+                cmd = srv.commands[cid]
+                seq = srv.command_seq.get(cid)
+                if seq:
+                    # a scripted status sequence: the command stays queued /
+                    # started for a while before it completes
+                    cmd["status"] = seq.pop(0)
+                return self._reply(200, cmd)
             return self._reply(404, {"message": "no route"})
         if method == "PUT":
             mm = MOVIE_RE.match(p)
@@ -187,7 +194,11 @@ class FakeRadarr(BaseHTTPRequestHandler):
             return self._reply(404, {"message": "no route"})
         if method == "POST" and p == "/api/v3/command":
             cid = 41 + len(srv.commands)
-            srv.commands[cid] = {"id": cid, "status": "completed"}
+            seq = list(srv.command_statuses or [])
+            status = seq.pop(0) if seq else "completed"
+            srv.commands[cid] = {"id": cid, "status": status}
+            if seq:
+                srv.command_seq[cid] = seq
             if body.get("name") == "RescanMovie" and srv.on_rescan:
                 srv.on_rescan(srv, srv.movies[body["movieId"]])
             return self._reply(201, {"id": cid, "name": body.get("name")})
@@ -231,7 +242,7 @@ def make_files(lib, s):
 
 
 class Env:
-    def __init__(self, specs, fault=None, on_rescan=None):
+    def __init__(self, specs, fault=None, on_rescan=None, command_statuses=None):
         self.d = tempfile.mkdtemp(prefix="mrn-")
         TMPDIRS.append(self.d)
         self.lib = os.path.join(self.d, "movies")
@@ -253,6 +264,8 @@ class Env:
         srv.movies = movies
         srv.calls = []
         srv.commands = {}
+        srv.command_seq = {}
+        srv.command_statuses = command_statuses
         srv.fault = fault
         srv.on_rescan = on_rescan
         srv.lib = self.lib
@@ -354,6 +367,16 @@ ROCKY9 = {"id": 9, "title": "Rocky II", "year": 1982, "tmdb": 9999,
 GHOST = {"id": 12, "title": "Ghost Film", "year": 2001, "tmdb": 12,
          "folder": "Ghost Film (2001)", "bn": "Ghost Film (2001) Bluray-1080p.mkv",
          "on_disk": False, "sidecars": []}
+# fix 104 (2026-12-15): the Paper Tiger case. Radarr's file record was stale
+# (the movieFile path was not on disk), the rename ran, the post-rename sync
+# failed and the rollback cleared the record (hasFile=false) until an operator
+# rescanned. The fix reconciles BEFORE the disk is touched.
+STALE = {"id": 13, "title": "Paper Tiger", "year": 2025, "tmdb": 1283603,
+         "folder": "Paper Tiger (2025)",
+         "bn": "Paper Tiger (2025) Bluray-1080p.mkv",
+         "sidecars": ["Paper Tiger (2025) Bluray-1080p.es.srt"]}
+STALE_NEW_FOLDER = "PaperTiger2025"
+STALE_NEW_BN = "PaperTiger2025.Bluray-1080p.mkv"
 ALL_FIXTURES = [BF, BOLA, FERRIS, BREAK]
 
 
@@ -407,6 +430,36 @@ def fault_mf_and_restore(m, p, b):
     if p.startswith("/api/v3/movie/") and str(b.get("path", "")).endswith("/" + BF["folder"]):
         return 500
     return None
+
+
+# ------------------------------------------- fix 104: reconcile behaviours --
+def rescan_fixes_stale(srv, m):
+    # the scan re-discovers the real file and repairs the stale record
+    m["movieFile"]["path"] = os.path.join(srv.lib, STALE["folder"], STALE["bn"])
+    m["movieFile"]["relativePath"] = STALE["bn"]
+    m["hasFile"] = True
+
+
+def rescan_keeps_stale(srv, m):
+    # the scan completes but the record stays stale: nothing may be renamed
+    return None
+
+
+def fault_command_post(m, p, b):
+    # Radarr refuses the RescanMovie command outright
+    if m == "POST" and p == "/api/v3/command":
+        return 500
+    return None
+
+
+def command_polls(calls):
+    return [c for c in calls if c[0] == "GET" and c[1].startswith("/api/v3/command/")]
+
+
+def make_stale(env, mid=13):
+    # Radarr's movieFile record points at a file that is not on disk, while
+    # the real file (named by relativePath) IS on disk.
+    env.srv.movies[mid]["movieFile"]["path"] = env.path(STALE["folder"], "gone.mkv")
 
 
 # ------------------------------------------------------------------ tests --
@@ -660,6 +713,106 @@ check("existing target: pre-existing target untouched", os.listdir(target) == ["
 check("existing target: no PUT or POST", not puts(r.calls) and not posts(r.calls), r.calls)
 check("existing target: log says target already exists", "target already exists" in read_log(env),
       read_log(env))
+env.close()
+
+print("\n== fix 104: pre-flight Radarr reconcile (a stale file record never reaches the disk) ==")
+# 1. a movie whose movieFile agrees with the disk: NO RescanMovie at all
+env = Env([BF])
+r = env.run("--apply")
+check("consistent record: apply exits 0", r.rc == 0, r.err)
+check("consistent record: no RescanMovie command is posted", not posts(r.calls), posts(r.calls))
+check("consistent record: the command endpoint is never polled",
+      not command_polls(r.calls), command_polls(r.calls))
+check("consistent record: the disk rename still happened",
+      os.path.isfile(env.path(BF_NEW_FOLDER, BF_NEW_BN))
+      and not os.path.exists(env.path(BF["folder"])), env.tree())
+env.close()
+
+# 1b. PLAN mode never reconciles (a rescan is a write)
+env = Env([STALE])
+make_stale(env)
+r = env.run()
+check("plan mode: no POST at all (the reconcile is apply-only)", not posts(r.calls), posts(r.calls))
+check("plan mode: only GET requests", all(c[0] == "GET" for c in r.calls), r.calls)
+check("plan mode: the disk is untouched", os.path.isfile(env.path(STALE["folder"], STALE["bn"])),
+      env.tree())
+env.close()
+
+# 2. a stale record: reconcile first, then the rename proceeds
+env = Env([STALE], on_rescan=rescan_fixes_stale)
+make_stale(env)
+before = env.tree()
+r = env.run("--apply")
+cmd = posts(r.calls)
+check("stale record: apply exits 0", r.rc == 0, r.err)
+check("stale record: exactly one RescanMovie command is posted",
+      len(cmd) == 1 and cmd[0][3] == {"name": "RescanMovie", "movieId": 13}, cmd)
+check("stale record: the command was polled until it completed",
+      len(command_polls(r.calls)) >= 1, command_polls(r.calls))
+check("stale record: the movie was re-read after the scan",
+      any(c[0] == "GET" and c[1] == "/api/v3/movie/13" for c in r.calls), r.calls)
+check("stale record: the reconcile is logged",
+      "action=reconcile id=13 radarr=rescanned" in r.out, r.out)
+check("stale record: the disk rename happened",
+      os.path.isfile(env.path(STALE_NEW_FOLDER, STALE_NEW_BN))
+      and not os.path.exists(env.path(STALE["folder"])), env.tree())
+check("stale record: the sidecar moved with it",
+      os.path.isfile(env.path(STALE_NEW_FOLDER, "PaperTiger2025.Bluray-1080p.es.srt")), env.tree())
+check("stale record: Radarr ends up pointing at the new names",
+      env.srv.movies[13]["path"] == env.path(STALE_NEW_FOLDER)
+      and env.srv.movies[13]["movieFile"]["path"] == env.path(STALE_NEW_FOLDER, STALE_NEW_BN)
+      and env.srv.movies[13]["movieFile"]["relativePath"] == STALE_NEW_BN,
+      env.srv.movies[13])
+check("stale record: the map holds an ok entry for 13",
+      (env.map() or {}).get("13", {}).get("status") == "ok", env.map())
+env.close()
+
+# 3. the scan completes but the record is still inconsistent: skip, disk untouched
+env = Env([STALE], on_rescan=rescan_keeps_stale)
+make_stale(env)
+before = env.tree()
+r = env.run("--apply")
+check("still stale: apply exits 0", r.rc == 0, r.err)
+check("still stale: the run skips with reason=radarr-no-file",
+      "action=skip id=13 reason=radarr-no-file radarr=rescan" in r.out, r.out)
+check("still stale: the disk is untouched", env.tree() == before, env.tree())
+check("still stale: no PUT was sent", not puts(r.calls), r.calls)
+check("still stale: counted as skipped", "renamed=0 skipped=1 failed=0" in r.out, r.out)
+env.close()
+
+# 4. the RescanMovie command is rejected: skip, disk untouched
+env = Env([STALE], fault=fault_command_post)
+make_stale(env)
+before = env.tree()
+r = env.run("--apply")
+check("command POST rejected: apply exits 0", r.rc == 0, r.err)
+check("command POST rejected: the run skips with reason=radarr-no-file",
+      "reason=radarr-no-file radarr=rescan" in r.out, r.out)
+check("command POST rejected: the disk is untouched", env.tree() == before, env.tree())
+check("command POST rejected: no PUT was sent", not puts(r.calls), r.calls)
+env.close()
+
+# 5. the command stays queued/started for two polls, then completes
+env = Env([STALE], on_rescan=rescan_fixes_stale,
+           command_statuses=["queued", "started", "completed"])
+make_stale(env)
+r = env.run("--apply")
+polls = command_polls(r.calls)
+check("slow command: apply exits 0", r.rc == 0, r.err)
+check("slow command: the poll loop waited for the command to finish",
+      len(polls) >= 2, polls)
+check("slow command: the rename proceeded after the scan",
+      os.path.isfile(env.path(STALE_NEW_FOLDER, STALE_NEW_BN)), env.tree())
+env.close()
+
+# 6. a removed film (unmonitored, no file record) is never rescanned/resurrected
+env = Env([FERRIS])
+r = env.run("--apply")
+check("removed film: apply exits 0", r.rc == 0, r.err)
+check("removed film: no RescanMovie is posted", not posts(r.calls), posts(r.calls))
+check("removed film: no PUT at all", not puts(r.calls), puts(r.calls))
+check("removed film: the file is left alone",
+      os.path.isfile(env.path(FERRIS["folder"], FERRIS["bn"])), env.tree())
 env.close()
 
 print("\n== the API key never appears in any artifact ==")
