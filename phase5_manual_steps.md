@@ -2203,6 +2203,27 @@ container-vs-film comparison, resolved by a later `done` at 22:59 — treating
 them as live was the false alarm fix 88 removed. An unreadable log prints
 `UNKNOWN`, never `no failures`.
 
+**`skip(seeding)` is expected (fix 106, 2026-12-15).** `/data` is a hardlink layout:
+Radarr/Sonarr import a finished torrent by hardlinking it into `/data/media`. A
+library file that is still hardlinked to its seeding copy in `/data/torrents` is
+**deferred**, not normalized. The log line is
+`skip(seeding): still hardlinked to a torrent copy: <path>`, logged once per
+file state and retried every sweep. Why: the normalizer rewrites the file
+atomically, which would give the library path a new inode and leave the seed
+copy at full size, so the title would cost its size twice (on 2026-12-15 this
+filled `/data`). Consequences:
+
+- A title that keeps seeding stays un-normalized. Jellyfin keeps its original
+  audio and subtitles until the torrent is removed. This is intended.
+- The next sweep after the torrent is removed (`nlink` drops to 1) normalizes it
+  with no operator action.
+- **Do not** delete seed torrents to clear the skip, and do not force the remux.
+  The owner decided to defer and never delete a seed automatically.
+- To reclaim the space on purpose, remove the torrent through qBittorrent's
+  admin helper: `sudo bash qbt_admin.sh --remove-torrent "<name>" --yes`.
+  Confirm the library file's `nlink` is 1 (`stat -c %h <file>`) and check
+  `/var/log/media-normalize.log` for `done:` on the next sweep.
+
 ---
 
 ### 10j. Housekeeping after the first remux (ops scripts, 2026-11-19)

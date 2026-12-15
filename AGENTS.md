@@ -125,6 +125,8 @@ the frame rate (some HEVC MKVs report `duration=N/A`), and only then the
 container duration. The container duration is the *last* resort because it can
 be inflated by a longer dub (fix 61); the ±5 s verify gate is unchanged.
 
+**fix 106 (2026-12-15) — the normalizer defers seeding files.** `/data` is a hardlink layout, so a library file can still be hardlinked to its torrent copy while the torrent seeds. The normalizer then **skips** it with `skip(seeding)` in `/var/log/media-normalize.log` and retries every sweep, so the audio/subtitle policy is applied once the torrent is removed. This is expected. Do **not** "fix" it by deleting seed torrents or by forcing the remux. The owner decided to defer and never delete a seed automatically. The manual reclaim is `sudo bash qbt_admin.sh --remove-torrent "<name>" --yes`.
+
 ## Rule 3 — change protocol for this repo
 
 Any edit to `phase5_compose.yaml`, `phase5_apply.sh`, `phase5_diag.sh` or
